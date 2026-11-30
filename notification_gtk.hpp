@@ -148,7 +148,7 @@ struct Timer {
     std::string key;
     std::vector<kalwer::delaypress::Stroke> strokes;
     std::size_t typed=0;
-    bool manual=false, send_escape=false;
+    bool manual=false, send_escape=false, mouse=false;
     std::optional<kalwer::delaypress::Stroke> delayed_stroke;
     bool typing() const { return manual && deadline && typed>0; }
     void clear() {
@@ -156,7 +156,7 @@ struct Timer {
         source=0; deadline=0; ended=0; hide_after=false;
         top.close(); side.close(); g_clear_object(&top.custom_icon);
         input.reset(); g_clear_object(&monitor);
-        manual=false; send_escape=false; delayed_stroke.reset(); typed=0; strokes.clear();
+        manual=false; send_escape=false; mouse=false; delayed_stroke.reset(); typed=0; strokes.clear();
     }
     void hide_parent() {
         top.close();
@@ -177,7 +177,7 @@ struct Timer {
             side.title=cancel?"Canceled":sent?"Text typed":"Typing failed";
             side.detail=cancel && typed?"Stopped typing":"";
         } else {
-            side.title=cancel?"Canceled":sent?key+" sent":"Keypress failed";
+            side.title=cancel?"Canceled":sent?key+" sent":mouse?"Click failed":"Keypress failed";
             side.detail=cancel?key+" skipped":"";
         }
         side.icon=cancel?"×":sent?"✓":"!";
@@ -214,7 +214,7 @@ struct Timer {
                     side.number=0; side.icon="…"; side.ring=double(typed)/strokes.size();
                     side.progress=1;
                 } else {
-                    side.title=manual?"Typing clipboard":"Pressing";
+                    side.title=manual?"Typing clipboard":mouse?"Clicking":"Pressing";
                     side.upcoming_key=manual?"":key;
                     side.number=std::max(1,int(std::ceil(left))); side.ring=std::clamp(left/3.,0.,1.);
                     side.progress=ease(std::min(age,3-left)/.18);
@@ -284,16 +284,17 @@ inline void start(const std::string& command, const char* clipboard=nullptr,
             timer.strokes=std::move(*strokes);
         else error="Text needs a different keyboard layout";
     }
-    if (!request) error="Use /delaypress enter 20s or a mapped key";
+    if (!request) error="Use /delaypress enter 20s or /delaypress mouse1 20s";
     if (request && request->stroke) {
         timer.delayed_stroke=request->stroke;
         timer.strokes.push_back(*request->stroke);
     }
-    if (error.empty()) error=timer.input.arm(request->key,cancel,timer.strokes);
+    if (error.empty()) error=timer.input.arm(*request,cancel,timer.strokes);
     if (!error.empty()) {
         timer.dwell=2.4; timer.open_top(Layout::wide,error,"kalwer");
     } else {
         timer.manual=manual;
+        timer.mouse=request->mouse!=nullptr;
         timer.send_escape=request->key.keysym==GDK_KEY_Escape;
         timer.key=manual?"Clipboard":request->label.empty()?request->key.name:request->label; timer.deadline=timer.start+gint64(request->seconds)*G_USEC_PER_SEC;
         timer.hide_after=true; timer.dwell=std::min(1.65,request->seconds-.40);

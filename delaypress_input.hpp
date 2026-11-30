@@ -24,6 +24,12 @@ inline constexpr Key keys[] = {
     {"Up", KEY_UP, GDK_KEY_Up}, {"Down", KEY_DOWN, GDK_KEY_Down},
     {"Home", KEY_HOME, GDK_KEY_Home}, {"End", KEY_END, GDK_KEY_End},
 };
+struct MouseButton { const char* name; const char* label; unsigned short linux_code, x11_button; };
+inline constexpr MouseButton mouse_buttons[] = {
+    {"mouse1", "Left click", BTN_LEFT, 1}, {"mouse2", "Right click", BTN_RIGHT, 3},
+    {"mouse3", "Middle click", BTN_MIDDLE, 2}, {"mouse4", "Back click", BTN_SIDE, 8},
+    {"mouse5", "Forward click", BTN_EXTRA, 9},
+};
 struct Stroke {
     guint keycode;
     bool shift, altgr;
@@ -73,7 +79,13 @@ inline std::optional<std::vector<Stroke>> text_strokes(const char* text, int gro
     }
     return result;
 }
-struct Request { Key key; int seconds; std::string label{}; std::optional<Stroke> stroke{}; };
+struct Request {
+    Key key;
+    int seconds;
+    std::string label{};
+    std::optional<Stroke> stroke{};
+    const MouseButton* mouse=nullptr;
+};
 inline std::optional<Request> parse(const std::string& command) {
     std::istringstream in(command);
     std::string verb, key, delay, extra;
@@ -93,6 +105,9 @@ inline std::optional<Request> parse(const std::string& command) {
         seconds=first_seconds;
     }
     if (!seconds) return {};
+    for (const auto& button : mouse_buttons)
+        if (!g_ascii_strcasecmp(button.name,key.c_str()))
+            return Request{keys[0],seconds,button.label,{},&button};
     for (auto k : keys)
         if (!g_ascii_strcasecmp(k.name,key.c_str()) || (k.linux_code==KEY_ENTER && !g_ascii_strcasecmp(key.c_str(),"return")))
             return Request{k,seconds};
@@ -141,6 +156,7 @@ class Input {
     bool registered = false;
     int device = -1;
     Key key = keys[0];
+    const MouseButton* mouse = nullptr;
     void (*canceled)() = nullptr;
 #ifdef KALWER_HAVE_XTEST
     GdkDisplay* display = nullptr;
@@ -157,7 +173,7 @@ class Input {
         if (!GDK_IS_X11_DISPLAY(display)) { display=nullptr; return false; }
         auto* x = GDK_DISPLAY_XDISPLAY(display);
         int event, error, major, minor;
-        target = XKeysymToKeycode(x,key.keysym);
+        target = mouse ? mouse->x11_button : XKeysymToKeycode(x,key.keysym);
         if (!target || !XTestQueryExtension(x,&event,&error,&major,&minor)) return false;
         escape = XKeysymToKeycode(x,GDK_KEY_Escape);
         gdk_x11_display_error_trap_push(display);
@@ -173,7 +189,7 @@ class Input {
     }
     bool grab_kde() {
         constexpr gint32 esc = 0x01000000; // Qt::Key_Escape
-        const gchar* id[] = {component,action,"Kalwer","Cancel delayed keypress",nullptr};
+        const gchar* id[] = {component,action,"Kalwer","Cancel delayed input",nullptr};
         bus = g_bus_get_sync(G_BUS_TYPE_SESSION,nullptr,nullptr);
         if (!bus) return false;
         auto* reply = call("doRegister",g_variant_new("(^as)",id));
@@ -205,9 +221,20 @@ class Input {
         g_variant_unref(reply);
         return ok;
     }
+    bool create_device(const char* name) {
+        uinput_setup setup{};
+        g_strlcpy(setup.name,name,sizeof setup.name);
+        setup.id.bustype = BUS_VIRTUAL;
+        return ioctl(device,UI_DEV_SETUP,&setup)==0 && ioctl(device,UI_DEV_CREATE)==0;
+    }
+    bool prepare_mouse() {
+        // Relative axes and BTN_LEFT let udev/libinput classify this as a mouse.
+        return ioctl(device,UI_SET_EVBIT,EV_REL)==0 &&
+            ioctl(device,UI_SET_RELBIT,REL_X)==0 && ioctl(device,UI_SET_RELBIT,REL_Y)==0 &&
+            ioctl(device,UI_SET_KEYBIT,BTN_LEFT)==0 && ioctl(device,UI_SET_KEYBIT,mouse->linux_code)==0 &&
+            create_device("Kalwer delayed click");
+    }
     bool prepare_keyboard(const std::vector<Stroke>& strokes) {
-        device = open("/dev/uinput",O_WRONLY|O_NONBLOCK|O_CLOEXEC);
-        if (device<0 || ioctl(device,UI_SET_EVBIT,EV_KEY)<0) return false;
         // udev identifies a keyboard by its ordinary letter-key capabilities.
         for (int code=KEY_ESC;code<=KEY_D;++code)
             if (ioctl(device,UI_SET_KEYBIT,code)<0) return false;
@@ -224,21 +251,25 @@ class Input {
                 enabled[code]=true;
             }
         }
-        uinput_setup setup{};
-        g_strlcpy(setup.name,"Kalwer delayed keypress",sizeof setup.name);
-        setup.id.bustype = BUS_VIRTUAL;
-        return ioctl(device,UI_DEV_SETUP,&setup)==0 && ioctl(device,UI_DEV_CREATE)==0;
+        return create_device("Kalwer delayed keypress");
     }
 public:
-    std::string arm(Key chosen,void (*on_cancel)(),const std::vector<Stroke>& strokes={}) {
+    std::string arm(const Request& request,void (*on_cancel)(),const std::vector<Stroke>& strokes={}) {
         reset();
-        key=chosen;
+        key=request.key;
+        mouse=request.mouse;
         canceled=on_cancel;
         const bool wayland = g_strcmp0(g_getenv("XDG_SESSION_TYPE"),"wayland")==0 ||
             (g_getenv("WAYLAND_DISPLAY") && g_strcmp0(g_getenv("XDG_SESSION_TYPE"),"x11")!=0);
         if (wayland) {
             if (!grab_kde()) { reset(); return "Global Esc unavailable"; }
-            if (!prepare_keyboard(strokes)) { reset(); return "Cannot open virtual keyboard"; }
+            device = open("/dev/uinput",O_WRONLY|O_NONBLOCK|O_CLOEXEC);
+            if (device<0 || ioctl(device,UI_SET_EVBIT,EV_KEY)<0 ||
+                !(mouse ? prepare_mouse() : prepare_keyboard(strokes))) {
+                const auto* error=mouse ? "Cannot open virtual mouse" : "Cannot open virtual keyboard";
+                reset();
+                return error;
+            }
             return {};
         }
 #ifdef KALWER_HAVE_XTEST
@@ -251,14 +282,15 @@ public:
 #ifdef KALWER_HAVE_XTEST
         if (display) {
             auto* x=GDK_DISPLAY_XDISPLAY(display);
-            const bool down=XTestFakeKeyEvent(x,target,True,0);
-            const bool up=XTestFakeKeyEvent(x,target,False,0);
+            const auto fake=mouse ? XTestFakeButtonEvent : XTestFakeKeyEvent;
+            const bool down=fake(x,target,True,0);
+            const bool up=fake(x,target,False,0);
             XSync(x,False);
             return down && up;
         }
 #endif
         input_event events[4]{};
-        events[0].type=EV_KEY; events[0].code=key.linux_code; events[0].value=1;
+        events[0].type=EV_KEY; events[0].code=mouse ? mouse->linux_code : key.linux_code; events[0].value=1;
         events[1].type=EV_SYN; events[1].code=SYN_REPORT;
         events[2]=events[0]; events[2].value=0;
         events[3]=events[1];
@@ -315,6 +347,7 @@ public:
         display=nullptr;
 #endif
         if (device>=0) { close(device); device=-1; }
+        mouse=nullptr;
     }
 };
 }
