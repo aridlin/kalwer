@@ -42,7 +42,7 @@ inline constexpr std::array commands = {
     Command{"/terminal", "Run a shell command", "> "},
 #ifdef __linux__
     Command{"/manualpaste", "Type clipboard text after 3 seconds (Esc cancels)", ""},
-    Command{"/delaypress", "Schedule a keypress: /delaypress enter 20s (Esc cancels)", ""},
+    Command{"/delaypress", "Schedule input: /delaypress enter 20s or /delaypress mouse1 20s (Esc cancels)", ""},
 #endif
     Command{"/jobs", "Show background commands", "<"},
     Command{"/index", "System-wide file index status", ""},
