@@ -1,4 +1,5 @@
 #pragma once
+#include "dither_press.hpp"
 #include "file_browser_gtk.hpp"
 #include <map>
 #include <memory>
@@ -126,7 +127,8 @@ struct Popup : std::enable_shared_from_this<Popup> {
                    item.kind == "image"   ? "image-x-generic"
                    : item.kind == "video" ? "video-x-generic"
                                           : "text-x-generic",
-                   item.kind == "image" ? item.thumbnail : "",
+                   item.kind == "image" ? item.thumbnail
+                                        : item.kind == "video" ? item.url : "",
                    false,
                    item.modified,
                    folded};
@@ -242,9 +244,24 @@ struct Popup : std::enable_shared_from_this<Popup> {
       return;
     auto found = records.find(path);
     if (meme && copy) {
-      if (found != records.end())
+      if (found != records.end()) {
         gtk_clipboard_set_text(gtk_clipboard_get(GDK_SELECTION_CLIPBOARD),
                                found->second.url.c_str(), -1);
+        if (found->second.id.empty())
+          return;
+        auto task = g_task_new(nullptr, nullptr, nullptr, nullptr);
+        g_task_set_task_data(task, new std::string(found->second.id),
+                             +[](gpointer data) { delete static_cast<std::string *>(data); });
+        g_task_run_in_thread(task, +[](GTask *job, gpointer, gpointer data, GCancellable *) {
+          try {
+            count_meme_copy(*static_cast<std::string *>(data));
+          } catch (const std::exception &) {
+            g_warning("Kalwer could not record a meme copy.");
+          }
+          g_task_return_boolean(job, TRUE);
+        });
+        g_object_unref(task);
+      }
       return;
     }
     const bool cached = g_file_test(path.c_str(), G_FILE_TEST_IS_REGULAR);
@@ -525,6 +542,22 @@ inline GtkWidget *create(GtkWidget *host, bool meme,
   auto session = std::make_shared<Popup>(host, meme, std::move(close));
   session->root = files::create(host, "", session->close, false);
   if (meme) {
+    g_signal_connect(session->root, "draw", G_CALLBACK(+[](GtkWidget *widget, cairo_t *cr, gpointer) -> gboolean {
+      using namespace kalwer::dither_press;
+      auto surface = cairo_image_surface_create(CAIRO_FORMAT_RGB24, size, size);
+      std::memcpy(cairo_image_surface_get_data(surface), tile.data(), sizeof(tile));
+      cairo_surface_mark_dirty(surface);
+      cairo_save(cr);
+      cairo_set_source_surface(cr, surface, 0, 0);
+      cairo_pattern_set_extend(cairo_get_source(cr), CAIRO_EXTEND_REPEAT);
+      cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_NEAREST);
+      cairo_rectangle(cr, 0, 0, gtk_widget_get_allocated_width(widget),
+                      gtk_widget_get_allocated_height(widget));
+      cairo_fill(cr);
+      cairo_restore(cr);
+      cairo_surface_destroy(surface);
+      return FALSE;
+    }), nullptr);
     auto action = [&](const char *label, GCallback callback) {
       auto button = gtk_button_new_with_label(label);
       gtk_box_pack_start(GTK_BOX(files::preview_actions), button, FALSE, FALSE, 0);

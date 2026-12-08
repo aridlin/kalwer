@@ -85,9 +85,9 @@ constexpr int kQueryLimit = 512;
 constexpr int kOutputWidth = 320;
 constexpr int kOutputHeight = 378;
 #ifdef KALWER_LOCAL_BUILD
-constexpr const char* kKalwerVersion = "0.13.8+local.1";
+constexpr const char* kKalwerVersion = "0.13.9+local.1";
 #else
-constexpr const char* kKalwerVersion = "0.13.8";
+constexpr const char* kKalwerVersion = "0.13.9";
 #endif
 constexpr const char* kLatestReleaseUrl =
     "https://github.com/aridlin/kalwer/releases/latest";
@@ -185,6 +185,7 @@ struct State {
     cairo_surface_t* output_snapshot = nullptr;
     GtkAllocation output_snapshot_bounds{};
     bool output_interacted = false;
+    bool output_hovered = false;
     bool output_finished = false;
     int output_exit_status = 0;
     guint output_status_source = 0;
@@ -1689,7 +1690,10 @@ std::string create_command_job(const std::string& command) {
         "'Kalwer command finished' \"$kalwer_command\\nexit 0\"; "
         "else notify-send -a Kalwer -u critical -i dialog-error "
         "'Kalwer command failed' \"$kalwer_command\\nexit $kalwer_status\"; fi; fi; "
-        "sleep 2.2; exit $kalwer_status";
+        "if [[ ! -e " + std::string(quoted_background) + " ]]; then "
+        "tmux set-option -p -t \"$TMUX_PANE\" remain-on-exit-format ''; "
+        "tmux set-option -p -t \"$TMUX_PANE\" remain-on-exit on; "
+        "else sleep 2.2; fi; exit $kalwer_status";
     g_free(quoted_command);
     g_free(quoted_status);
     g_free(quoted_background);
@@ -1727,6 +1731,12 @@ std::string create_command_job(const std::string& command) {
         const_cast<gchar*>(session.c_str()),
         const_cast<gchar*>("status"),
         const_cast<gchar*>("off"),
+        const_cast<gchar*>(";"),
+        const_cast<gchar*>("set-option"),
+        const_cast<gchar*>("-t"),
+        const_cast<gchar*>(session.c_str()),
+        const_cast<gchar*>("mouse"),
+        const_cast<gchar*>("on"),
         nullptr,
     };
     g_spawn_sync(nullptr, option_argv, nullptr,
@@ -1803,6 +1813,26 @@ void mark_output_interaction() {
 
 gboolean close_output_timeout(gpointer);
 
+void schedule_output_close() {
+    if (state.output_finished && !state.output_interacted && !state.output_hovered &&
+        !state.output_closing && !state.output_close_source) {
+        state.output_close_source = g_timeout_add(
+            static_cast<guint>(std::max(1.0, state.output_close_ms)),
+            close_output_timeout, nullptr);
+    }
+}
+
+gboolean on_output_crossing(GtkWidget*, GdkEventCrossing* event, gpointer) {
+    if (event->detail == GDK_NOTIFY_INFERIOR) return FALSE;
+    state.output_hovered = event->type == GDK_ENTER_NOTIFY;
+    if (state.output_hovered && state.output_close_source) {
+        g_source_remove(state.output_close_source);
+        state.output_close_source = 0;
+    }
+    schedule_output_close();
+    return FALSE;
+}
+
 void mark_output_finished(int exit_status) {
     if (state.output_finished) return;
     state.output_finished = true;
@@ -1812,11 +1842,7 @@ void mark_output_finished(int exit_status) {
             (state.output_interacted ? " · PIN" : " · AUTO");
         gtk_label_set_text(GTK_LABEL(state.output_status), label.c_str());
     }
-    if (!state.output_interacted && !state.output_close_source) {
-        state.output_close_source = g_timeout_add(
-            static_cast<guint>(std::max(1.0, state.output_close_ms)),
-            close_output_timeout, nullptr);
-    }
+    schedule_output_close();
 }
 
 gboolean poll_output_status(gpointer) {
@@ -1835,7 +1861,7 @@ gboolean poll_output_status(gpointer) {
 
 gboolean close_output_timeout(gpointer) {
     state.output_close_source = 0;
-    if (!state.output_interacted) close_output_and_kalwer();
+    if (!state.output_interacted && !state.output_hovered) close_output_and_kalwer();
     return G_SOURCE_REMOVE;
 }
 
@@ -2028,7 +2054,7 @@ void mark_current_job_background() {
 void background_current_job(GtkButton*, gpointer) {
     if (state.output_session.empty()) return;
     mark_current_job_background();
-    state.output_keep_session = true;
+    state.output_keep_session = !state.output_finished;
     close_output_and_kalwer();
 }
 
@@ -2090,6 +2116,7 @@ void open_popup(const kalwer::PopupDocument& document, const std::string& sessio
     const bool terminal = !session.empty();
     const std::string& command = document.title;
     state.output_interacted = false;
+    state.output_hovered = false;
     state.output_finished = false;
     state.output_exit_status = 0;
     state.output_session = session;
@@ -2268,6 +2295,9 @@ void open_popup(const kalwer::PopupDocument& document, const std::string& sessio
     g_signal_connect(state.output_canvas, "draw", G_CALLBACK(on_output_draw), nullptr);
     g_signal_connect(state.output_window, "key-press-event", G_CALLBACK(on_output_key), nullptr);
     if (terminal) {
+    gtk_widget_add_events(state.output_window, GDK_ENTER_NOTIFY_MASK | GDK_LEAVE_NOTIFY_MASK);
+    g_signal_connect(state.output_window, "enter-notify-event", G_CALLBACK(on_output_crossing), nullptr);
+    g_signal_connect(state.output_window, "leave-notify-event", G_CALLBACK(on_output_crossing), nullptr);
     g_signal_connect(state.output_terminal, "button-press-event", G_CALLBACK(on_output_pointer), nullptr);
     g_signal_connect(state.output_terminal, "scroll-event", G_CALLBACK(on_output_pointer), nullptr);
     g_signal_connect(state.output_terminal, "child-exited", G_CALLBACK(output_child_exited), nullptr);
@@ -2309,6 +2339,12 @@ void start_command_popup(const std::string& command, const std::string& existing
     if (command.empty() || state.output_window) return;
     const std::string session = existing_session.empty() ? create_command_job(command) : existing_session;
     if (session.empty() || !tmux_session_exists(session)) return;
+    if (!existing_session.empty()) {
+        if (auto* job = find_job(session)) {
+            g_unlink(job->background_path.c_str());
+            job->background = false;
+        }
+    }
     open_popup({command, {}}, session);
 }
 

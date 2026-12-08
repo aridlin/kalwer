@@ -1,9 +1,56 @@
 #pragma once
 #include <gst/app/gstappsink.h>
 #include <gst/gst.h>
+#include <gst/video/video.h>
 #include <gtk/gtk.h>
+#include <cstring>
+#include <string>
 #include <vector>
 namespace kalwer::media {
+inline GdkPixbuf *video_poster(const std::string &url, int size) {
+  gst_init(nullptr, nullptr);
+  auto player = gst_element_factory_make("playbin", nullptr);
+  auto sink = gst_element_factory_make("appsink", nullptr);
+  if (!player || !sink) {
+    if (player)
+      gst_object_unref(player);
+    if (sink)
+      gst_object_unref(sink);
+    return nullptr;
+  }
+  gst_object_ref_sink(sink);
+  auto caps = gst_caps_new_simple("video/x-raw", "format", G_TYPE_STRING, "RGB",
+                                  "width", G_TYPE_INT, size,
+                                  "height", G_TYPE_INT, size,
+                                  "pixel-aspect-ratio", GST_TYPE_FRACTION, 1, 1,
+                                  nullptr);
+  gst_app_sink_set_caps(GST_APP_SINK(sink), caps);
+  gst_caps_unref(caps);
+  g_object_set(player, "uri", url.c_str(), "video-sink", sink, "flags", 1u,
+               nullptr);
+  GdkPixbuf *image = nullptr;
+  gst_element_set_state(player, GST_STATE_PAUSED);
+  if (auto sample = gst_app_sink_try_pull_preroll(GST_APP_SINK(sink), 6 * GST_SECOND)) {
+    GstVideoInfo info{};
+    GstVideoFrame frame{};
+    if (gst_video_info_from_caps(&info, gst_sample_get_caps(sample)) &&
+        gst_video_frame_map(&frame, &info, gst_sample_get_buffer(sample), GST_MAP_READ)) {
+      int width = GST_VIDEO_FRAME_WIDTH(&frame);
+      int height = GST_VIDEO_FRAME_HEIGHT(&frame);
+      image = gdk_pixbuf_new(GDK_COLORSPACE_RGB, FALSE, 8, width, height);
+      auto source = static_cast<const guchar *>(GST_VIDEO_FRAME_PLANE_DATA(&frame, 0));
+      for (int row = 0; row < height; ++row)
+        std::memcpy(gdk_pixbuf_get_pixels(image) + row * gdk_pixbuf_get_rowstride(image),
+                    source + row * GST_VIDEO_FRAME_PLANE_STRIDE(&frame, 0), width * 3);
+      gst_video_frame_unmap(&frame);
+    }
+    gst_sample_unref(sample);
+  }
+  gst_element_set_state(player, GST_STATE_NULL);
+  gst_object_unref(sink);
+  gst_object_unref(player);
+  return image;
+}
 struct Player {
   GtkWidget *canvas = nullptr;
   GtkWidget *button = nullptr;

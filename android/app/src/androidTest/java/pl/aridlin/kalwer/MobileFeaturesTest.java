@@ -178,7 +178,7 @@ public final class MobileFeaturesTest
             activity, activity.getSharedPreferences("kalwer", 0), false, null,
             () -> {});
         popup[0].show();
-        popup[0].preview(fixture, "fixture.json", true, null);
+        popup[0].preview(fixture, "fixture.json", true, null, "");
       });
       waitFor(() -> popup[0].getWindow().getDecorView().hasWindowFocus() &&
                     !popup[0].busy);

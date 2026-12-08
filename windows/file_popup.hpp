@@ -607,6 +607,7 @@ struct Entry {
   std::uint64_t date = 0, size = 0;
   std::string url, thumb, kind;
   bool bin_text = false;
+  std::string meme_id;
 };
 inline void sort_entries(std::vector<Entry> &out, bool mixed) {
   std::stable_sort(out.begin(), out.end(), [mixed](auto &a, auto &b) {
@@ -875,6 +876,8 @@ struct Panel : std::enable_shared_from_this<Panel> {
             e.url = media(row.at("url").get<std::string>(), p.meme);
             e.thumb = row.value("thumbnail", "");
             e.kind = row.value("kind", row.value("mime", "file"));
+            if (p.meme)
+              e.meme_id = row.value("id", "");
             e.bin_text = !p.meme &&
                          row.value("text", e.kind == "text" ||
                                                e.kind.starts_with("text/"));
@@ -912,8 +915,11 @@ struct Panel : std::enable_shared_from_this<Panel> {
           Http client;
           if (!self->alive)
             throw std::runtime_error("Closed");
-          path = download(client, media(item.thumb, self->meme),
-                          "thumbnail.jpg", 8 * 1024 * 1024);
+          if (self->meme && item.kind == "video")
+            path = download(client, item.url, utf8(item.name), 24 * 1024 * 1024);
+          else
+            path = download(client, media(item.thumb, self->meme),
+                            "thumbnail.jpg", 8 * 1024 * 1024);
         }
         if (fs::exists(path))
           bitmap = thumbnail(path);
@@ -1088,9 +1094,35 @@ struct Panel : std::enable_shared_from_this<Panel> {
     if (busy)
       return;
     if (auto item = selected_meme()) {
-      message = copy_text_to_clipboard(owner, wide(item->url))
-                    ? "Copied."
-                    : "Clipboard is unavailable.";
+      if (!copy_text_to_clipboard(owner, wide(item->url))) {
+        message = "Clipboard is unavailable.";
+        return;
+      }
+      message = "Copied.";
+      struct CopyEvent {
+        std::weak_ptr<Panel> panel;
+        std::string id;
+      };
+      auto event = new CopyEvent{weak_from_this(), item->meme_id};
+      if (!TrySubmitThreadpoolCallback(
+              [](PTP_CALLBACK_INSTANCE, void *data) {
+                std::unique_ptr<CopyEvent> event(static_cast<CopyEvent *>(data));
+                try {
+                  Http http;
+                  count_meme_copy(http, event->id);
+                } catch (const std::exception &) {
+                  if (auto panel = event->panel.lock()) {
+                    std::lock_guard lock(panel->mutex);
+                    panel->completions.push_back([](Panel &p) {
+                      p.message = "Copied. Popularity could not be updated.";
+                    });
+                  }
+                }
+              },
+              event, nullptr)) {
+        delete event;
+        message = "Copied. Popularity could not be updated.";
+      }
       return;
     }
     if (service == "notes" && preview) {

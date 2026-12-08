@@ -164,6 +164,20 @@ struct Page {
   std::vector<std::string> categories;
   int next = -1;
 };
+inline void count_meme_copy(const std::string &id, const std::string &base = meme_base) {
+  Http http;
+  auto html = http.request(base);
+  std::smatch csrf;
+  const std::regex token(R"csrf(name="csrf" value="([a-f0-9]{64})")csrf");
+  if (!std::regex_search(html, csrf, token))
+    throw std::runtime_error("Could not start a meme session.");
+  auto form = "id=" + escape(id) + "&csrf=" + csrf[1].str();
+  Json response(http.request(base + "api.php?action=bump",
+                             "POST", form,
+                             {"Content-Type: application/x-www-form-urlencoded"}));
+  if (!json_object_get_boolean_member(response.object(), "ok"))
+    throw std::runtime_error("Could not record this copy.");
+}
 inline Page memes(const std::string &query, const std::string &category,
                   int offset, GCancellable *cancel = nullptr,
                   const std::string &base = meme_base) {

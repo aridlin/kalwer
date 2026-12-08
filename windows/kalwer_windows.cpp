@@ -57,6 +57,7 @@
 #include <map>
 #include <vector>
 #include "file_popup.hpp"
+#include "../dither_press.hpp"
 #include "categories.hpp"
 #include "fred.hpp"
 
@@ -89,7 +90,7 @@ constexpr UINT kCommandChangedMessage = WM_APP + 42;
 constexpr UINT kCloseAdminPopupMessage = WM_APP + 45;
 constexpr wchar_t kAdminWindowTitle[] = L"Kalwer Administrator PTY";
 constexpr float kCloseDurationMs = 280.0f;
-constexpr wchar_t kKalwerVersion[] = L"0.13.8";
+constexpr wchar_t kKalwerVersion[] = L"0.13.9";
 constexpr wchar_t kLatestReleaseUrl[] =
     L"https://github.com/aridlin/kalwer/releases/latest";
 
@@ -561,6 +562,7 @@ struct RenderDevice {
     ComPtr<ID2D1DeviceContext> d2d_context;
     ComPtr<ID2D1Bitmap1> ui_target;
     ComPtr<ID2D1SolidColorBrush> brush;
+    ComPtr<ID2D1BitmapBrush> meme_background;
     ComPtr<IDWriteFactory> write_factory;
     ComPtr<IDWriteTextFormat> title_format, signal_heading;
     ComPtr<IDWriteTextFormat> character_format;
@@ -3062,6 +3064,23 @@ void draw_file_panel(float left, float top) {
   if (!p)
     return;
   auto &r = state.render;
+  if (p->meme && !p->choosing) {
+    using namespace kalwer::dither_press;
+    if (!r.meme_background) {
+      ComPtr<ID2D1Bitmap> bitmap;
+      auto properties = D2D1::BitmapProperties(
+          D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE));
+      if (SUCCEEDED(r.d2d_context->CreateBitmap(D2D1::SizeU(size, size), tile.data(),
+                                               size * sizeof(tile[0]), properties, &bitmap)))
+        r.d2d_context->CreateBitmapBrush(
+            bitmap.Get(), D2D1::BitmapBrushProperties(D2D1_EXTEND_MODE_WRAP,
+                D2D1_EXTEND_MODE_WRAP, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR),
+            D2D1::BrushProperties(), &r.meme_background);
+    }
+    if (r.meme_background)
+      r.d2d_context->FillRectangle(D2D1::RectF(left - 8, top - 4, left + 454, top + 502),
+                                   r.meme_background.Get());
+  }
   p->hits.clear();
   p->animating = false;
   auto text = [&](const std::wstring &s, float x, float y,
@@ -4049,9 +4068,17 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
             }
             if (state.popup_open && state.popup_job &&
                 !state.popup_job->running.load() && !state.popup_job->interacted) {
+                POINT pointer{};
+                bool hovered = false;
+                if (GetCursorPos(&pointer) && ScreenToClient(window, &pointer)) {
+                    float x = pointer.x / state.render.scale + (detached_popup() ? kLogicalWidth : 0);
+                    float y = pointer.y / state.render.scale - (detached_popup() ? 0 : update_banner.offset());
+                    hovered = x >= kLogicalWidth + 28 && x <= kExpandedLogicalWidth - 10 &&
+                              y >= 44 && y <= (detached_popup() ? 612 : 472);
+                }
                 const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now() - state.popup_job->finished_at).count();
-                if (elapsed >= state.output_close_ms) {
+                if (!hovered && elapsed >= state.output_close_ms) {
                     close_popup(false, false);
                     return 0;
                 }

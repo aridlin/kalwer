@@ -25,6 +25,7 @@ final class ServicePopup extends Dialog {
   final ArrayList<JSONObject> items = new ArrayList<>();
   final ArrayList<ServiceApi.Local> pending = new ArrayList<>();
   final ExecutorService io = Executors.newSingleThreadExecutor();
+  static final ExecutorService memeCopies = Executors.newSingleThreadExecutor();
   final ThreadPoolExecutor images = new ThreadPoolExecutor(
       2, 2, 0, TimeUnit.SECONDS, new ArrayBlockingQueue<>(24),
       new ThreadPoolExecutor.DiscardOldestPolicy());
@@ -56,18 +57,20 @@ final class ServicePopup extends Dialog {
       JSONObject item = items.get(p);
       ImageView image = (ImageView)row.getChildAt(0);
       ((TextView)row.getChildAt(1)).setText(item.optString("name"));
-      String thumb = item.optString("thumbnail");
+      boolean video = memes && "video".equals(item.optString("kind"));
+      String thumb = item.optString(video ? "url" : "thumbnail");
       if (!memes && item.optString("mime").startsWith("image/") &&
           item.optLong("size") < 8 * 1024 * 1024)
         thumb = item.optString("url");
       image.setTag(thumb);
-      image.setImageResource(android.R.drawable.ic_menu_gallery);
+      image.setImageResource(video ? android.R.drawable.ic_media_play
+                                   : android.R.drawable.ic_menu_gallery);
       if (!thumb.isEmpty()) {
         Bitmap bitmap = cache.get(thumb);
         if (bitmap != null)
           image.setImageBitmap(bitmap);
         else
-          thumbnail(thumb, image);
+          thumbnail(thumb, image, video);
       }
       return row;
     }
@@ -100,8 +103,13 @@ final class ServicePopup extends Dialog {
             .anchor(root);
     root.setBackground(new android.graphics.drawable.Drawable() {
       final Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG);
+      final Paint press = memes ? ditherPress() : null;
       final int[] at = new int[2];
       public void draw(Canvas c) {
+        if (press != null) {
+          c.drawRect(getBounds(), press);
+          return;
+        }
         if (Appearance.popupMode > 0 && snapshot != null &&
             !snapshot.isRecycled()) {
           root.getLocationOnScreen(at);
@@ -203,6 +211,25 @@ final class ServicePopup extends Dialog {
   }
   int dp(int n) {
     return Math.round(n * activity.getResources().getDisplayMetrics().density);
+  }
+  private Paint ditherPress() {
+    // Rising stripe, density three, from BotFury's Dumb-ass Dither atlas.
+    int[] stripe = {21, 138, 69, 162, 81, 168, 84, 42};
+    int size = 16;
+    int[] pixels = new int[size * size];
+    for (int y = 0; y < size; y++)
+      for (int x = 0; x < size; x++)
+        pixels[y * size + x] = (stripe[y / 2] & (1 << (x / 2))) != 0
+                                   ? 0xff43231b : 0xff191815;
+    Bitmap tile = Bitmap.createBitmap(pixels, size, size, Bitmap.Config.ARGB_8888);
+    BitmapShader shader = new BitmapShader(tile, Shader.TileMode.REPEAT, Shader.TileMode.REPEAT);
+    float density = activity.getResources().getDisplayMetrics().density;
+    Matrix scale = new Matrix();
+    scale.setScale(density, density);
+    shader.setLocalMatrix(scale);
+    Paint paint = new Paint();
+    paint.setShader(shader);
+    return paint;
   }
   int color() { return 0xff000000 | Appearance.ACCENT[Appearance.theme]; }
   TextView text(String s, int size) {
@@ -342,22 +369,37 @@ final class ServicePopup extends Dialog {
         main.post(() -> load(false));
     });
   }
-  void thumbnail(String value, ImageView image) {
+  void thumbnail(String value, ImageView image, boolean video) {
     int token = generation;
     images.execute(() -> {
       try {
-        ServiceApi client = new ServiceApi();
-        File file = client.download(activity, ServiceApi.media(value, memes),
-                                    "thumbnail.jpg", 8 * 1024 * 1024);
-        BitmapFactory.Options size = new BitmapFactory.Options();
-        size.inJustDecodeBounds = true;
-        BitmapFactory.decodeFile(file.toString(), size);
-        size.inSampleSize = 1;
-        while (size.outWidth / size.inSampleSize > 320 ||
-               size.outHeight / size.inSampleSize > 320)
-          size.inSampleSize *= 2;
-        size.inJustDecodeBounds = false;
-        Bitmap bitmap = BitmapFactory.decodeFile(file.toString(), size);
+        String address = ServiceApi.media(value, memes);
+        Bitmap bitmap;
+        if (video) {
+          var retriever = new android.media.MediaMetadataRetriever();
+          try {
+            retriever.setDataSource(address, Collections.emptyMap());
+            if (Build.VERSION.SDK_INT >= 27)
+              bitmap = retriever.getScaledFrameAtTime(
+                  0, android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 320, 180);
+            else
+              bitmap = retriever.getFrameAtTime(0);
+          } finally {
+            retriever.release();
+          }
+        } else {
+          File file = new ServiceApi().download(activity, address,
+                                                 "thumbnail.jpg", 8 * 1024 * 1024);
+          BitmapFactory.Options size = new BitmapFactory.Options();
+          size.inJustDecodeBounds = true;
+          BitmapFactory.decodeFile(file.toString(), size);
+          size.inSampleSize = 1;
+          while (size.outWidth / size.inSampleSize > 320 ||
+                 size.outHeight / size.inSampleSize > 320)
+            size.inSampleSize *= 2;
+          size.inJustDecodeBounds = false;
+          bitmap = BitmapFactory.decodeFile(file.toString(), size);
+        }
         if (bitmap == null)
           return;
         cache.put(value, bitmap);
@@ -408,9 +450,9 @@ final class ServicePopup extends Dialog {
          value -> preview((File)value, item.optString("name"),
                           !memes && item.optBoolean(
                               "text", item.optString("mime").startsWith("text/")),
-                          memes ? url : null));
+                          memes ? url : null, item.optString("id")));
   }
-  void preview(File file, String name, boolean binText, String memeUrl) {
+  void preview(File file, String name, boolean binText, String memeUrl, String memeId) {
     stopVideo();
     preview = true;
     body.removeAllViews();
@@ -463,6 +505,16 @@ final class ServicePopup extends Dialog {
     buttons.addView(button("Copy", () -> {
       if (memeUrl != null) {
         copy(ClipData.newPlainText(name, memeUrl));
+        memeCopies.execute(() -> {
+          try {
+            new ServiceApi().countMemeCopy(memeId);
+          } catch (Exception error) {
+            main.post(() -> {
+              if (!disposed && buttons.isAttachedToWindow())
+                status.setText("Copied. Popularity could not be updated.");
+            });
+          }
+        });
       } else if (binText) {
         task(() -> {
           // Keep the text comfortably below the Android Binder transaction limit.

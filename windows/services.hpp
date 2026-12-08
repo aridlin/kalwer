@@ -378,6 +378,19 @@ inline Json memes(Http &http, const std::string &q, const std::string &cat,
       "https://memes.aridlin.pl/kalwer.php?action=list&q=" + encode(q) +
       "&cat=" + encode(cat) + "&offset=" + std::to_string(offset)));
 }
+inline void count_meme_copy(Http &http, const std::string &id) {
+  auto html = http.request("https://memes.aridlin.pl/");
+  std::smatch csrf;
+  const std::regex token(R"csrf(name="csrf" value="([a-f0-9]{64})")csrf");
+  if (!std::regex_search(html, csrf, token))
+    throw std::runtime_error("Could not start a meme session.");
+  auto form = "id=" + encode(id) + "&csrf=" + csrf[1].str();
+  auto response = Json::parse(http.request(
+      "https://memes.aridlin.pl/api.php?action=bump", "POST", form,
+      "Content-Type: application/x-www-form-urlencoded\r\n"));
+  if (!response.value("ok", false))
+    throw std::runtime_error("Could not record this copy.");
+}
 inline std::string upload_meme(Http &http, const fs::path &file,
                                const std::string &category,
                                const std::string &name, bool validate = false) {

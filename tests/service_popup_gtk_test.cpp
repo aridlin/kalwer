@@ -1,6 +1,7 @@
 #include "../service_popup_gtk.hpp"
 #include <cassert>
 #include <iostream>
+#include <utility>
 void wait(const std::function<bool()> &ready) {
   auto end = g_get_monotonic_time() + 30000000;
   while (!ready() && g_get_monotonic_time() < end) {
@@ -27,7 +28,11 @@ int main(int argc, char **argv) {
   });
   assert(item != kalwer::files::entries.end());
   auto path = item->path;
+  // Exercise the clipboard without incrementing popularity in production.
+  auto &record = p->records.at(path);
+  auto id = std::exchange(record.id, "");
   p->open(path, true);
+  record.id = std::move(id);
   auto clipboard = gtk_clipboard_get(GDK_SELECTION_CLIPBOARD);
   auto link = gtk_clipboard_wait_for_text(clipboard);
   assert(link && p->records.at(path).url == link);

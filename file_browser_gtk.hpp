@@ -243,6 +243,16 @@ inline void pump_images() {
         task, +[](GTask *task, gpointer, gpointer data, GCancellable *) {
           auto w = static_cast<ImageWork *>(data);
           std::string path;
+          if (w->path.starts_with(kalwer::services::meme_base)) {
+            auto type = g_content_type_guess(w->path.c_str(), nullptr, 0, nullptr);
+            bool video = type && g_str_has_prefix(type, "video/");
+            g_free(type);
+            if (video) {
+              auto image = kalwer::media::video_poster(w->path, w->size);
+              g_task_return_pointer(task, image, image ? g_object_unref : nullptr);
+              return;
+            }
+          }
           if (w->path.starts_with(kalwer::services::meme_base) ||
               w->path.starts_with(std::string(kalwer::services::bin_base) +
                                   "/file/"))

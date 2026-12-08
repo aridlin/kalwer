@@ -131,6 +131,26 @@ final class ServiceApi {
                     "&cat=" + enc(category) + "&offset=" + offset,
                 "GET", null, null));
   }
+  void countMemeCopy(String id) throws Exception {
+    String csrf = value(request(MEMES, "GET", null, null), "csrf");
+    if (!csrf.matches("[a-f0-9]{64}"))
+      throw new IOException("Could not start a meme session.");
+    byte[] form = ("id=" + enc(id) + "&csrf=" + csrf).getBytes(StandardCharsets.UTF_8);
+    HttpURLConnection connection = connect(MEMES + "api.php?action=bump", "POST");
+    connection.setDoOutput(true);
+    connection.setRequestProperty("Content-Type", "application/x-www-form-urlencoded");
+    connection.setFixedLengthStreamingMode(form.length);
+    try (OutputStream out = connection.getOutputStream()) {
+      out.write(form);
+    } catch (IOException error) {
+      connection.disconnect();
+      throw error;
+    }
+    JSONObject reply = new JSONObject(new String(
+        response(connection, 4096), StandardCharsets.UTF_8));
+    if (!reply.optBoolean("ok"))
+      throw new IOException("Could not record this copy.");
+  }
   JSONArray bin() throws Exception {
     return new JSONArray(request(BIN + "/items", "GET", null, null));
   }
