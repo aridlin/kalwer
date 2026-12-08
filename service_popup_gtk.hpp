@@ -6,6 +6,7 @@
 namespace kalwer::services {
 struct Popup : std::enable_shared_from_this<Popup> {
   GtkWidget *host, *root, *controls, *category = nullptr, *upload_box = nullptr;
+  GtkWidget *copy_image_button = nullptr;
   bool meme, alive = true, busy = false, choosing = false, pending_open = false;
   unsigned serial = 0;
   int next = -1;
@@ -209,10 +210,43 @@ struct Popup : std::enable_shared_from_this<Popup> {
     }
     g_list_free(children);
   }
+  void show_file(const std::string &path) {
+    if (copy_image_button)
+      gtk_widget_set_visible(
+          copy_image_button,
+          gdk_pixbuf_get_file_info(path.c_str(), nullptr, nullptr) != nullptr);
+    files::show_file(path);
+  }
+  void copy_image() {
+    auto image = gdk_pixbuf_new_from_file(files::selected.c_str(), nullptr);
+    if (!image) {
+      status("Could not copy this image.");
+      return;
+    }
+    gtk_clipboard_set_image(gtk_clipboard_get(GDK_SELECTION_CLIPBOARD), image);
+    g_object_unref(image);
+  }
+  void share_link() {
+    auto item = records.find(files::selected);
+    if (item == records.end())
+      return;
+    auto escaped = g_uri_escape_string(item->second.url.c_str(), nullptr, FALSE);
+    auto address = std::string("mailto:?body=") + escaped;
+    g_free(escaped);
+    if (!gtk_show_uri_on_window(GTK_WINDOW(host), address.c_str(),
+                                GDK_CURRENT_TIME, nullptr))
+      status("Could not open your email app.");
+  }
   void open(const std::string &path, bool copy) {
     if (path.empty())
       return;
     auto found = records.find(path);
+    if (meme && copy) {
+      if (found != records.end())
+        gtk_clipboard_set_text(gtk_clipboard_get(GDK_SELECTION_CLIPBOARD),
+                               found->second.url.c_str(), -1);
+      return;
+    }
     const bool cached = g_file_test(path.c_str(), G_FILE_TEST_IS_REGULAR);
     const bool copy_text =
         copy && !meme && found != records.end() && found->second.textual;
@@ -220,7 +254,7 @@ struct Popup : std::enable_shared_from_this<Popup> {
       if (copy)
         files::copy_path(path);
       else
-        files::show_file(path);
+        show_file(path);
       return;
     }
     if (found == records.end() || busy)
@@ -263,7 +297,7 @@ struct Popup : std::enable_shared_from_this<Popup> {
           else if (copy)
             files::copy_path(*result);
           else
-            files::show_file(*result);
+            self->show_file(*result);
         });
   }
   void key_dialog() {
@@ -404,6 +438,7 @@ struct Popup : std::enable_shared_from_this<Popup> {
     gtk_widget_hide(files::browser_tools);
     gtk_widget_show_all(upload_box);
     gtk_stack_set_visible_child_name(GTK_STACK(files::stack), "upload");
+    gtk_widget_grab_focus(name);
   }
   void send(const std::string &path, const std::string &category,
             const std::string &name) {
@@ -489,6 +524,18 @@ inline GtkWidget *create(GtkWidget *host, bool meme,
                          std::function<void()> close) {
   auto session = std::make_shared<Popup>(host, meme, std::move(close));
   session->root = files::create(host, "", session->close, false);
+  if (meme) {
+    auto action = [&](const char *label, GCallback callback) {
+      auto button = gtk_button_new_with_label(label);
+      gtk_box_pack_start(GTK_BOX(files::preview_actions), button, FALSE, FALSE, 0);
+      g_signal_connect_swapped(button, "clicked", callback, session.get());
+      return button;
+    };
+    action("Share", G_CALLBACK(+[](Popup *p) { p->share_link(); }));
+    session->copy_image_button =
+        action("Copy image", G_CALLBACK(+[](Popup *p) { p->copy_image(); }));
+    gtk_widget_set_no_show_all(session->copy_image_button, TRUE);
+  }
   session->controls = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
   auto title = gtk_label_new(meme ? "Memes" : "Binup");
   gtk_box_pack_start(GTK_BOX(session->controls), title, TRUE, TRUE, 0);

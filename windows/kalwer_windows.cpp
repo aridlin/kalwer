@@ -3279,15 +3279,23 @@ void draw_file_panel(float left, float top) {
       }
     }
     button(L"Copy", 0, 436, 90, [p] { p->copy_selected(); });
+    auto meme = p->selected_meme();
+    if (meme) {
+      button(L"Share", 190, 436, 65, [p] { p->share_meme_link(); });
+      if (meme->kind == "image")
+        button(L"Copy image", 260, 436, 110, [p] { p->copy_meme_image(); });
+    }
+    float playback_x = meme ? 375 : 200;
+    float playback_width = meme ? 65 : 90;
     if (p->animation && !p->animation->data->limited)
-      button(p->animation->data->paused ? L"Play" : L"Pause", 200, 436, 90,
+      button(p->animation->data->paused ? L"Play" : L"Pause", playback_x, 436, playback_width,
              [p] { p->animation->data->paused = !p->animation->data->paused; });
     if (p->video) {
       auto scale = state.render.scale;
       p->video->place(int((left - kLogicalWidth) * scale),
                       int((top + 110) * scale), int(440 * scale),
                       int(280 * scale));
-      button(p->video->state->wanted ? L"Pause" : L"Play", 200, 436, 90,
+      button(p->video->state->wanted ? L"Pause" : L"Play", playback_x, 436, playback_width,
              [p] { p->video->toggle(); });
       if (p->video->state->failed)
         p->message = "Preview unavailable. Use Open.";

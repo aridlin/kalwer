@@ -15,7 +15,7 @@ inline GtkWidget *window = nullptr;
 inline std::function<void()> close_requested;
 inline GtkWidget *toolbar, *browser_tools;
 inline GtkWidget *stack, *grid, *location, *search, *places, *status,
-    *preview_box, *preview_title, *bookmark;
+    *preview_box, *preview_title, *preview_actions, *bookmark;
 inline std::string directory, selected, pending_preview;
 inline std::vector<std::string> bookmarks;
 inline unsigned generation = 0;
@@ -751,6 +751,9 @@ inline gboolean key(GdkEventKey *e) {
       close_requested();
     return TRUE;
   }
+  if (GTK_IS_EDITABLE(gtk_window_get_focus(GTK_WINDOW(window))) &&
+      g_strcmp0(gtk_stack_get_visible_child_name(GTK_STACK(stack)), "upload") == 0)
+    return FALSE;
   if (!previewing && (e->state & GDK_CONTROL_MASK) &&
       (e->keyval == GDK_KEY_f || e->keyval == GDK_KEY_l)) {
     gtk_widget_grab_focus(e->keyval == GDK_KEY_f || service_mode ? search
@@ -942,7 +945,7 @@ inline GtkWidget *create(GtkWidget *host, std::string path,
       nullptr);
   auto preview = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
   gtk_stack_add_named(GTK_STACK(stack), preview, "preview");
-  auto actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+  auto actions = preview_actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
   gtk_box_pack_start(GTK_BOX(preview), actions, FALSE, FALSE, 0);
   preview_title = gtk_label_new("");
   drag(preview_title, "");

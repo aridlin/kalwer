@@ -21,16 +21,32 @@ int main(int argc, char **argv) {
   auto p = *ref;
   wait([&] { return !p->busy; });
   assert(!kalwer::files::entries.empty());
-  auto path = kalwer::files::entries.front().path;
+  auto item = std::find_if(kalwer::files::entries.begin(), kalwer::files::entries.end(),
+                           [&](const auto &entry) {
+    return p->records.at(entry.path).kind == "image";
+  });
+  assert(item != kalwer::files::entries.end());
+  auto path = item->path;
   p->open(path, true);
+  auto clipboard = gtk_clipboard_get(GDK_SELECTION_CLIPBOARD);
+  auto link = gtk_clipboard_wait_for_text(clipboard);
+  assert(link && p->records.at(path).url == link);
+  g_free(link);
+  p->open(path, false);
   wait([&] { return !p->busy; });
   assert(g_file_test(path.c_str(), G_FILE_TEST_IS_REGULAR));
-  auto clipboard =
-      gtk_clipboard_wait_for_uris(gtk_clipboard_get(GDK_SELECTION_CLIPBOARD));
-  assert(clipboard);
-  g_strfreev(clipboard);
+  assert(gtk_widget_get_visible(p->copy_image_button));
+  gtk_button_clicked(GTK_BUTTON(p->copy_image_button));
+  auto image = gtk_clipboard_wait_for_image(clipboard);
+  assert(image);
+  g_object_unref(image);
   p->choose();
   assert(p->choosing);
+  p->upload_form(path);
+  assert(GTK_IS_ENTRY(gtk_window_get_focus(GTK_WINDOW(host))));
+  GdkEventKey typed{};
+  typed.keyval = GDK_KEY_a;
+  assert(!kalwer::files::key(&typed));
   p->restore();
   wait([&] { return !p->busy; });
   assert(!p->choosing);

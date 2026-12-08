@@ -4,6 +4,7 @@
 #include <deque>
 #include <functional>
 #include <gdiplus.h>
+#include <limits>
 #include <wincodec.h>
 #include <wrl/client.h>
 #ifdef _MSC_VER
@@ -1044,9 +1045,54 @@ struct Panel : std::enable_shared_from_this<Panel> {
                           : "Clipboard is unavailable.";
         });
   }
+  const Entry *selected_meme() const {
+    if (!meme || review || choosing)
+      return nullptr;
+    if (!preview)
+      return visible.empty() ? nullptr : &entries[visible[selection]];
+    auto item = std::find_if(entries.begin(), entries.end(), [&](const Entry &entry) {
+      return entry.path == selected;
+    });
+    return item == entries.end() ? nullptr : &*item;
+  }
+  void share_meme_link() {
+    if (auto item = selected_meme()) {
+      auto uri = wide("mailto:?body=" + encode(item->url));
+      if (reinterpret_cast<INT_PTR>(ShellExecuteW(owner, L"open", uri.c_str(),
+                                                  nullptr, nullptr, SW_SHOWNORMAL)) <= 32)
+        message = "Could not open your email app.";
+    }
+  }
+  void copy_meme_image() {
+    if (!preview || busy)
+      return;
+    run(
+        [path = selected](Http &) {
+          auto bitmap = image_thumbnail(path, (std::numeric_limits<int>::max)());
+          if (!bitmap)
+            throw std::runtime_error("Could not copy this image.");
+          return bitmap;
+        },
+        [](Panel &p, std::shared_ptr<Bitmap> bitmap) {
+          bool copied = false;
+          if (OpenClipboard(p.owner)) {
+            copied = EmptyClipboard() && SetClipboardData(CF_BITMAP, bitmap->handle);
+            if (copied)
+              bitmap->handle = nullptr;
+            CloseClipboard();
+          }
+          p.message = copied ? "Copied." : "Clipboard is unavailable.";
+        });
+  }
   void copy_selected() {
     if (busy)
       return;
+    if (auto item = selected_meme()) {
+      message = copy_text_to_clipboard(owner, wide(item->url))
+                    ? "Copied."
+                    : "Clipboard is unavailable.";
+      return;
+    }
     if (service == "notes" && preview) {
       copy_text_to_clipboard(owner, preview_text);
       return;
@@ -1243,7 +1289,7 @@ struct Panel : std::enable_shared_from_this<Panel> {
     auto c = cat == "all" ? (categories.empty() ? "image" : categories.front())
                           : cat;
     auto name = utf8(file.stem().wstring());
-    if (meme) {
+    if (meme && files.size() == 1) {
       auto title = prompt(owner, L"Name", file.stem().wstring());
       if (!title)
         return;

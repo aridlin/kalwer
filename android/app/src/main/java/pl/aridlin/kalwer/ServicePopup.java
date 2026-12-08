@@ -382,6 +382,9 @@ final class ServicePopup extends Dialog {
   void gallery() {
     stopVideo();
     preview = false;
+    getWindow().setSoftInputMode(
+        WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN |
+        WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
     form = null;
     body.removeAllViews();
     body.addView(grid, new LinearLayout.LayoutParams(-1, -1));
@@ -393,15 +396,21 @@ final class ServicePopup extends Dialog {
   void open(JSONObject item) {
     if (busy)
       return;
-    task(()
-             -> api.download(activity,
-                             ServiceApi.media(item.getString("url"), memes),
-                             item.getString("name"), 200L * 1024 * 1024),
+    String url;
+    try {
+      url = ServiceApi.media(item.optString("url"), memes);
+    } catch (IOException e) {
+      status.setText(e.getMessage());
+      return;
+    }
+    task(() -> api.download(activity, url, item.getString("name"),
+                            200L * 1024 * 1024),
          value -> preview((File)value, item.optString("name"),
                           !memes && item.optBoolean(
-                              "text", item.optString("mime").startsWith("text/"))));
+                              "text", item.optString("mime").startsWith("text/")),
+                          memes ? url : null));
   }
-  void preview(File file, String name, boolean binText) {
+  void preview(File file, String name, boolean binText, String memeUrl) {
     stopVideo();
     preview = true;
     body.removeAllViews();
@@ -452,7 +461,9 @@ final class ServicePopup extends Dialog {
     LinearLayout buttons = new LinearLayout(activity);
     buttons.addView(button("Back", this::gallery));
     buttons.addView(button("Copy", () -> {
-      if (binText) {
+      if (memeUrl != null) {
+        copy(ClipData.newPlainText(name, memeUrl));
+      } else if (binText) {
         task(() -> {
           // Keep the text comfortably below the Android Binder transaction limit.
           int limit = 256 * 1024;
@@ -479,14 +490,21 @@ final class ServicePopup extends Dialog {
         copy(ClipData.newUri(activity.getContentResolver(), name, uri));
     }));
     buttons.addView(button("Share", () -> {
-      Intent send = new Intent(Intent.ACTION_SEND)
-                        .setType(mime)
-                        .putExtra(Intent.EXTRA_STREAM, uri)
-                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-      send.setClipData(
-          ClipData.newUri(activity.getContentResolver(), name, uri));
+      Intent send = new Intent(Intent.ACTION_SEND);
+      if (memeUrl != null) {
+        send.setType("text/plain").putExtra(Intent.EXTRA_TEXT, memeUrl);
+      } else {
+        send.setType(mime)
+            .putExtra(Intent.EXTRA_STREAM, uri)
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        send.setClipData(
+            ClipData.newUri(activity.getContentResolver(), name, uri));
+      }
       activity.startActivity(Intent.createChooser(send, "Share"));
     }));
+    if (memeUrl != null && mime.startsWith("image/"))
+      buttons.addView(button("Copy image", () ->
+          copy(ClipData.newUri(activity.getContentResolver(), name, uri))));
     body.addView(buttons);
     hideKeyboard();
   }
@@ -633,13 +651,18 @@ final class ServicePopup extends Dialog {
     ScrollView scroll = new ScrollView(activity);
     scroll.addView(form);
     body.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
-    for (ServiceApi.Local item : pending)
-      form.addView(text(item.name, 13));
     EditText name = new EditText(activity);
-    name.setText(pending.get(0).name);
-    name.setTextColor(color());
-    if (memes)
+    boolean rename = memes && pending.size() == 1;
+    if (rename) {
+      name.setSingleLine(true);
+      name.setHint("Item name");
+      name.setText(pending.get(0).name);
+      name.setTextColor(color());
       form.addView(name);
+    } else {
+      for (ServiceApi.Local item : pending)
+        form.addView(text(item.name, 13));
+    }
     Spinner destination = new Spinner(activity);
     ArrayList<String> cats = new ArrayList<>();
     for (int i = 1; i < category.getAdapter().getCount(); i++)
@@ -686,7 +709,20 @@ final class ServicePopup extends Dialog {
       pending.clear();
       gallery();
     }));
-    hideKeyboard();
+    if (rename) {
+      getWindow().setSoftInputMode(
+          WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE |
+          WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+      name.requestFocus();
+      name.setSelection(name.length());
+      name.post(() -> {
+        if (name.isAttachedToWindow() && name.hasFocus())
+          activity.getSystemService(android.view.inputmethod.InputMethodManager.class)
+              .showSoftInput(name, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT);
+      });
+    } else {
+      hideKeyboard();
+    }
   }
   void textForm() {
     if (busy)

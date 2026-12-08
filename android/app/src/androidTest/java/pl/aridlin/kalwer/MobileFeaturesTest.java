@@ -128,6 +128,37 @@ public final class MobileFeaturesTest
         found = true;
     assertTrue("Kalwer must be a share target", found);
   }
+  public void testMemeUploadNameReceivesImeInput() throws Throwable {
+    MainActivity activity = getActivity();
+    ServicePopup[] popup = new ServicePopup[1];
+    try {
+      runTestOnUiThread(() -> {
+        popup[0] = new ServicePopup(
+            activity, activity.getSharedPreferences("kalwer", 0), true, null,
+            () -> {});
+        popup[0].show();
+        popup[0].incoming(new Intent(Intent.ACTION_SEND)
+                              .setType("text/plain")
+                              .putExtra(Intent.EXTRA_TEXT, "shared fixture"));
+      });
+      waitFor(() -> popup[0].getWindow().getDecorView().hasWindowFocus());
+      runTestOnUiThread(() -> {
+        EditText name = find(popup[0].form, EditText.class);
+        assertNotNull(name);
+        assertTrue(name.hasFocus());
+        assertEquals("text.txt", name.getText().toString());
+        name.selectAll();
+        var editor = new android.view.inputmethod.EditorInfo();
+        var connection = name.onCreateInputConnection(editor);
+        assertNotNull(connection);
+        assertTrue(connection.commitText("new-name.txt", 1));
+        assertEquals("new-name.txt", name.getText().toString());
+      });
+    } finally {
+      if (popup[0] != null)
+        runTestOnUiThread(() -> popup[0].dismiss());
+    }
+  }
   public void testBinUpCopyUsesFullPlainText() throws Throwable {
     MainActivity activity = getActivity();
     var dir = new java.io.File(activity.getCacheDir(), "service-media");
@@ -147,7 +178,7 @@ public final class MobileFeaturesTest
             activity, activity.getSharedPreferences("kalwer", 0), false, null,
             () -> {});
         popup[0].show();
-        popup[0].preview(fixture, "fixture.json", true);
+        popup[0].preview(fixture, "fixture.json", true, null);
       });
       waitFor(() -> popup[0].getWindow().getDecorView().hasWindowFocus() &&
                     !popup[0].busy);
