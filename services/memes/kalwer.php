@@ -6,7 +6,7 @@ function answer(array $value,int $status=200): void {http_response_code($status)
 function items(): array {
  $rows=[];$stats=json_read(STATS_FILE);
  foreach(categories() as $category){$directory=STORAGE_DIR.'/'.$category;if(!is_dir($directory))continue;foreach(new DirectoryIterator($directory) as $entry){if($entry->isDot()||!$entry->isFile()||str_starts_with($entry->getFilename(),'.'))continue;$name=$entry->getFilename();$ext=strtolower(pathinfo($name,PATHINFO_EXTENSION));$id=hash('sha256',$category.'/'.$name);$rows[]=['id'=>$id,'name'=>$name,'category'=>$category,'kind'=>in_array($ext,['png','jpg','jpeg','webp','gif'],true)?'image':(in_array($ext,['mp4','webm','mov'],true)?'video':'text'),'url'=>'storage/'.rawurlencode($category).'/'.rawurlencode($name),'thumbnail'=>'kalwer.php?action=thumbnail&id='.$id,'mtime'=>$entry->getMTime(),'count'=>(int)($stats[$id]['count']??0),'path'=>$entry->getPathname()];if(count($rows)>=5000)break 2;}}
- usort($rows,fn($a,$b)=>$b['mtime']<=>$a['mtime'] ?: strcmp($a['name'],$b['name']));return $rows;
+ usort($rows,fn($a,$b)=>$b['count']<=>$a['count'] ?: $b['mtime']<=>$a['mtime']);return $rows;
 }
 function authenticate(): void {
  $token=(string)($_SERVER['HTTP_X_KALWER_UPLOAD_KEY']??'');$file=APP_ROOT.'/.kalwer-upload-keys.json';$keys=is_file($file)?json_decode((string)file_get_contents($file),true):[];$ok=false;
