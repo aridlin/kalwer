@@ -85,9 +85,9 @@ constexpr int kQueryLimit = 512;
 constexpr int kOutputWidth = 320;
 constexpr int kOutputHeight = 378;
 #ifdef KALWER_LOCAL_BUILD
-constexpr const char* kKalwerVersion = "0.13.7+local.1";
+constexpr const char* kKalwerVersion = "0.13.8+local.1";
 #else
-constexpr const char* kKalwerVersion = "0.13.7";
+constexpr const char* kKalwerVersion = "0.13.8";
 #endif
 constexpr const char* kLatestReleaseUrl =
     "https://github.com/aridlin/kalwer/releases/latest";
