@@ -88,14 +88,14 @@ struct Http {
   std::string request(const std::string &url, const std::string &method = "GET",
                       const std::string &body = {},
                       const std::vector<std::string> &headers = {},
-                      curl_mime *mime = nullptr) {
+                      curl_mime *mime = nullptr, long timeout_seconds = 300) {
     curl_easy_reset(curl);
     Buffer buffer{{}, 2 * 1024 * 1024};
     curl_easy_setopt(curl, CURLOPT_COOKIEFILE, "");
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "Kalwer");
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 8L);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 300L);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, timeout_seconds);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);

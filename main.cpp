@@ -16,6 +16,11 @@
 #include <gtk/gtk.h>
 #include "elevation_linux.hpp"
 #include <glib/gstdio.h>
+#ifdef KALWER_HAVE_IDLE_NOTIFY
+#include <gdk/gdkwayland.h>
+#include <glib-unix.h>
+#include "protocols/ext-idle-notify-client.h"
+#endif
 #include <gio/gunixsocketaddress.h>
 #include <json-glib/json-glib.h>
 #include "notes_client.hpp"
@@ -216,6 +221,7 @@ struct State {
 };
 
 State state;
+namespace availability { bool enabled(); }
 std::string suggested_completion();
 kalwer_files::Index file_index;
 unsigned long long file_request = 0, file_revision = 0;
@@ -226,7 +232,7 @@ std::string suggested_completion() {
     const std::string input = gtk_entry_get_text(GTK_ENTRY(state.entry));
     if (input.empty()) return {};
     if (input.front() == '/') {
-        auto commands = kalwer::matching_commands(input);
+        auto commands = kalwer::matching_commands(input,availability::enabled());
         if (!commands.empty()) {
             const auto selected = std::clamp(state.selection, 0, static_cast<int>(commands.size()) - 1);
             return std::string(commands[selected]->name);
@@ -742,7 +748,13 @@ CommandGlyph slash_glyph(std::string_view name) {
     return CommandGlyph::game;
 }
 
+namespace availability { void draw_current(cairo_t*,double,double,double); }
+bool availability_command(std::string_view command) {
+    return command=="/avaibility" || command=="/av";
+}
+
 void draw_slash_icon(cairo_t* cr,const std::string& name,double x,double y,double size) {
+    if (availability_command(name)) { availability::draw_current(cr,x,y,size); return; }
     if (name=="/manualpaste") { draw_clipboard_icon(cr,x,y,size); return; }
     cairo_save(cr);
     cairo_translate(cr,x,y);
@@ -1596,6 +1608,7 @@ void ensure_animation();
 void show_popup();
 
 #include "notification_gtk.hpp"
+#include "availability_gtk.hpp"
 
 GSocketService* sudo_prompt_service = nullptr;
 
@@ -2512,7 +2525,8 @@ void start_command_popup(const std::string& command, const std::string& existing
 }
 
 void dismiss_popup() {
-    if (sudo_prompt::password) sudo_prompt::close(false);
+    if (availability::choices) availability::close_picker();
+    else if (sudo_prompt::password) sudo_prompt::close(false);
     else if (state.output_window) close_output_and_kalwer();
     else hide_kalwer();
 }
@@ -3168,7 +3182,10 @@ void activate_selection(bool elevated = false) {
     }
     if (result.provider == "kalwer-slash") {
         const auto& name = result.identifier;
-        if (name == "/manualpaste") {
+        if (availability_command(name)) {
+            if (availability::enabled()) availability::open_picker();
+        }
+        else if (name == "/manualpaste") {
             notice::manualpaste();
         }
         else if (name == "/delaypress") {
@@ -3230,7 +3247,7 @@ void activate_selection(bool elevated = false) {
         else if (name == "/config-save") open_popup({"CONFIG",kalwer::appearance.save("preset.ini")?"Appearance preset saved.":"Could not save preset."});
         else if (name == "/config-load") { bool ok=kalwer::appearance.load("preset.ini");if(ok)save_settings();open_popup({"CONFIG",ok?"Preset restored. Reopen Kalwer to see it.":"No readable preset found."}); }
         else if (name == "/config") show_settings_window();
-        else if (name == "/help") { auto help=kalwer::help();help.body+="\nNOTES (Linux)\n";help.body+=kalwer::notes::help;open_popup(help); }
+        else if (name == "/help") { auto help=kalwer::help(availability::enabled());help.body+="\nNOTES (Linux)\n";help.body+=kalwer::notes::help;open_popup(help); }
         else if (name == "/updates") { request_update_check(true); open_popup({"KALWER UPDATES", std::string("Running v") + kKalwerVersion + "\n\n" + update_status.get()}); state.output_updates = true; }
         else if (name == "/index") open_popup({"SYSTEM FILE SEARCH", file_index.status() + "\n\nplocate indexes readable local filesystems, including home and mounted local drives. Virtual filesystems and network filesystems are excluded.\n\n/index-setup: install plocate if needed\n/reindex: refresh the incremental index\n\nUpdates run every 15 minutes while Kalwer is running."});
         else if (name == "/index-setup") {
@@ -3783,7 +3800,7 @@ void on_entry_changed(GtkEditable*, gpointer) {
     }
     if (!input.empty() && input.front() == '/') {
         std::vector<Result> commands;
-        for (const auto* c : kalwer::matching_commands(input)) {
+        for (const auto* c : kalwer::matching_commands(input,availability::enabled())) {
             Result r; r.identifier = c->name; r.text = c->name; r.subtext = c->description;
             r.provider = "kalwer-slash";
             commands.push_back(std::move(r));
@@ -3970,7 +3987,7 @@ void activate(GtkApplication* app, gpointer) {
     start_update_check();
     g_timeout_add(30, poll_files, nullptr);
     g_timeout_add_seconds(1, +[](gpointer) -> gboolean {
-        if (notice::timer.source || !update_ready || update_status.checking() || update_restart_path.empty() || state.output_window || file_index.busy() || notes_busy || notes_login_window || kalwer::files::window ||
+        if (availability::picker.window || availability::suggestion.window || notice::timer.source || !update_ready || update_status.checking() || update_restart_path.empty() || state.output_window || file_index.busy() || notes_busy || notes_login_window || kalwer::files::window ||
             (state.window && gtk_widget_get_visible(state.window)) || state.settings_window) return G_SOURCE_CONTINUE;
         for (const auto& job : state.jobs) {
             int status = 0;
@@ -4003,7 +4020,7 @@ void activate(GtkApplication* app, gpointer) {
         state.blur_source=g_timeout_add(40,+[](gpointer)->gboolean {
             state.blur_source=0;
             if (!state.window || !gtk_widget_get_visible(state.window) || !state.hide_on_blur ||
-                sudo_prompt::password) return G_SOURCE_REMOVE;
+                sudo_prompt::password || availability::choices) return G_SOURCE_REMOVE;
             GList* windows=gtk_window_list_toplevels();
             bool owned_focus=false;
             for (GList* it=windows;it;it=it->next)
@@ -4095,6 +4112,7 @@ void activate(GtkApplication* app, gpointer) {
         state.entry = nullptr;
     }), nullptr);
 
+    availability::start();
     if (state.resident) {
         if (!state.held) {
             g_application_hold(G_APPLICATION(app));
@@ -4111,6 +4129,7 @@ void activate(GtkApplication* app, gpointer) {
 void cleanup() {
     if (state.blur_source) g_source_remove(state.blur_source);
     sudo_prompt::cleanup();
+    availability::stop();
     notice::timer.clear();
     stop_query();
     if (state.query_delay_source) g_source_remove(state.query_delay_source);

@@ -13,3 +13,6 @@ __pycache__/
 /android/app/.cxx/
 
 /build-release/
+
+/protocols/ext-idle-notify-client.h
+/protocols/ext-idle-notify-code.c
