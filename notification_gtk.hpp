@@ -1,20 +1,53 @@
 // Included by the GTK host after its theme and launcher drawing helpers.
 namespace notice {
 enum class Layout { compact, wide };
+inline double ease(double v) { return (1-std::cos(G_PI*std::clamp(v,0.,1.)))/2; }
+
 struct Card {
     GtkWidget* window = nullptr;
+    GtkWidget* input_overlay = nullptr;
     std::string title, detail, icon, upcoming_key;
-    bool side=false;
+    bool side=false, interactive=false;
     Layout layout=Layout::compact;
     double progress=0, ring=0;
     int number=0;
-    void close() { if (window) gtk_widget_destroy(window); window=nullptr; }
+    guint slide_tick=0;
+    gint64 slide_start=0;
+    double slide_from=0,slide_to=0;
+    void close() {
+        if (slide_tick) gtk_widget_remove_tick_callback(window,slide_tick);
+        slide_tick=0;
+        if (window) gtk_widget_destroy(window);
+        window=nullptr;
+        input_overlay=nullptr;
+    }
+    int content_left() const { return layout==Layout::wide?42:46; }
+    double offset(int height) const { return height*(1-progress); }
+    void slide(bool reveal) {
+        if (slide_tick) gtk_widget_remove_tick_callback(window,slide_tick);
+        slide_from=progress;
+        slide_to=reveal?1:0;
+        slide_start=g_get_monotonic_time();
+        slide_tick=gtk_widget_add_tick_callback(window,
+            +[](GtkWidget*,GdkFrameClock* clock,gpointer data)->gboolean {
+                auto* card=static_cast<Card*>(data);
+                const double duration=card->slide_to?200000.:170000.;
+                const double elapsed=(gdk_frame_clock_get_frame_time(clock)-card->slide_start)/duration;
+                card->progress=std::lerp(card->slide_from,card->slide_to,ease(elapsed));
+                gtk_widget_queue_allocate(card->input_overlay);
+                gtk_widget_queue_draw(card->window);
+                if (elapsed<1) return G_SOURCE_CONTINUE;
+                card->slide_tick=0;
+                if (!card->slide_to) card->close();
+                return G_SOURCE_REMOVE;
+            },this,nullptr);
+    }
     void draw(cairo_t* cr) const {
         int w=gtk_widget_get_allocated_width(window),h=gtk_widget_get_allocated_height(window);
         cairo_set_operator(cr,CAIRO_OPERATOR_SOURCE);
         cairo_set_source_rgba(cr,0,0,0,0); cairo_paint(cr);
         cairo_set_operator(cr,CAIRO_OPERATOR_OVER);
-        cairo_translate(cr,side?w*(1-progress):0,side?0:h*(1-progress));
+        cairo_translate(cr,side?offset(w):0,side?0:offset(h));
         double edge=state.notice_outline;
         rounded_rectangle(cr,edge/2,edge/2,w-edge,h-edge+(side?0:8),8);
         theme_source_rgba(cr,0,.075,.043,.975); cairo_fill_preserve(cr);
@@ -89,26 +122,37 @@ struct Card {
                 cairo_scale(cr,ratio,ratio); gdk_cairo_set_source_pixbuf(cr,custom_icon,0,0);
                 cairo_paint(cr); cairo_restore(cr);
             } else draw_icon(cr,"kalwer",13,12,22);
+            if (title.empty()) return;
             PangoLayout* text=pango_cairo_create_layout(cr);
-            auto* font=pango_font_description_from_string("JetBrains Mono SemiBold 12");
+            auto* font=pango_font_description_from_string(interactive?"JetBrains Mono SemiBold 10":"JetBrains Mono SemiBold 12");
             pango_layout_set_font_description(text,font); pango_font_description_free(font);
             pango_layout_set_text(text,title.c_str(),-1);
-            int left=layout==Layout::wide?42:46;
+            int left=content_left();
             pango_layout_set_width(text,(w-left-(layout==Layout::wide?left:10))*PANGO_SCALE);
-            pango_layout_set_alignment(text,layout==Layout::wide?PANGO_ALIGN_CENTER:PANGO_ALIGN_LEFT);
+            pango_layout_set_alignment(text,layout==Layout::wide&&!interactive?PANGO_ALIGN_CENTER:PANGO_ALIGN_LEFT);
             pango_layout_set_ellipsize(text,PANGO_ELLIPSIZE_END);
             int height; pango_layout_get_pixel_size(text,nullptr,&height);
-            cairo_move_to(cr,left,(h-height)/2);
+            cairo_move_to(cr,left,interactive?5:(h-height)/2);
             theme_source_rgba(cr,.80,.94,.84,1); pango_cairo_show_layout(cr,text); g_object_unref(text);
         }
     }
     GdkPixbuf* custom_icon=nullptr;
-    void open(GdkMonitor* monitor,int x,int y,int width,int height) {
+    void open(GdkMonitor* monitor,int x,int y,int width,int height,GtkWidget* entry=nullptr) {
         close();
-        window=gtk_window_new(GTK_WINDOW_POPUP);
+        interactive=entry!=nullptr;
+        window=gtk_window_new(entry?GTK_WINDOW_TOPLEVEL:GTK_WINDOW_POPUP);
         auto* win=GTK_WINDOW(window);
-        gtk_window_set_title(win,side?"Kalwer countdown":"Kalwer notification");
-        gtk_window_set_accept_focus(win,FALSE); gtk_window_set_focus_on_map(win,FALSE);
+        gtk_window_set_title(win,entry?"Kalwer sudo":side?"Kalwer countdown":"Kalwer notification");
+        gtk_window_set_accept_focus(win,entry!=nullptr);
+        gtk_window_set_focus_on_map(win,entry!=nullptr);
+        if (entry) {
+            gtk_window_set_icon_name(win,"kalwer");
+            gtk_window_set_decorated(win,FALSE);
+            gtk_window_set_resizable(win,FALSE);
+            gtk_window_set_modal(win,TRUE);
+            gtk_window_set_skip_taskbar_hint(win,TRUE);
+            gtk_window_set_skip_pager_hint(win,TRUE);
+        }
         gtk_window_set_keep_above(win,TRUE);
         gtk_widget_set_app_paintable(window,TRUE);
         if (auto* visual=gdk_screen_get_rgba_visual(gtk_widget_get_screen(window))) gtk_widget_set_visual(window,visual);
@@ -117,7 +161,7 @@ struct Card {
         if (gtk_layer_is_supported()) {
             gtk_layer_init_for_window(win); gtk_layer_set_monitor(win,monitor);
             gtk_layer_set_layer(win,GTK_LAYER_SHELL_LAYER_OVERLAY);
-            gtk_layer_set_keyboard_mode(win,GTK_LAYER_SHELL_KEYBOARD_MODE_NONE);
+            gtk_layer_set_keyboard_mode(win,entry?GTK_LAYER_SHELL_KEYBOARD_MODE_EXCLUSIVE:GTK_LAYER_SHELL_KEYBOARD_MODE_NONE);
             gtk_layer_set_anchor(win,GTK_LAYER_SHELL_EDGE_LEFT,TRUE);
             gtk_layer_set_anchor(win,GTK_LAYER_SHELL_EDGE_TOP,TRUE);
             GdkRectangle bounds{}; gdk_monitor_get_geometry(monitor,&bounds);
@@ -126,16 +170,57 @@ struct Card {
             gtk_layer_set_exclusive_zone(win,-1);
         } else
 #endif
-        gtk_window_move(win,x,y);
+        {
+            if (entry) gtk_window_set_transient_for(win,GTK_WINDOW(state.window));
+            gtk_window_move(win,x,y);
+        }
         (void)monitor;
-        g_signal_connect(window,"draw",G_CALLBACK(+[](GtkWidget*,cairo_t* cr,gpointer self)->gboolean {
+        GtkWidget* drawing=window;
+        if (entry) {
+            input_overlay=gtk_overlay_new();
+            drawing=gtk_drawing_area_new();
+            gtk_container_add(GTK_CONTAINER(input_overlay),drawing);
+            gtk_overlay_add_overlay(GTK_OVERLAY(input_overlay),entry);
+            g_signal_connect(input_overlay,"get-child-position",
+                G_CALLBACK((+[](GtkOverlay* overlay,GtkWidget* child,GdkRectangle* allocation,gpointer data)->gboolean {
+                    auto* card=static_cast<Card*>(data);
+                    const int height=gtk_widget_get_allocated_height(GTK_WIDGET(overlay));
+                    const int width=gtk_widget_get_allocated_width(GTK_WIDGET(overlay));
+                    const int left=card->content_left();
+                    int natural;
+                    gtk_widget_get_preferred_height(child,nullptr,&natural);
+                    *allocation={left,height-3-natural+int(std::lround(card->offset(height))),
+                                 std::max(1,width-left-10),natural};
+                    return TRUE;
+                })),this);
+            gtk_container_add(GTK_CONTAINER(window),input_overlay);
+        }
+        g_signal_connect(drawing,"draw",G_CALLBACK(+[](GtkWidget*,cairo_t* cr,gpointer self)->gboolean {
             static_cast<Card*>(self)->draw(cr); return TRUE;
         }),this);
         gtk_widget_realize(window);
-        gdk_window_set_pass_through(gtk_widget_get_window(window),TRUE);
-        gtk_widget_show(window);
+        if (entry) {
+            gtk_widget_show_all(window);
+            gtk_window_present(win);
+            gtk_widget_grab_focus(entry);
+        } else {
+            gdk_window_set_pass_through(gtk_widget_get_window(window),TRUE);
+            gtk_widget_show(window);
+        }
     }
 };
+inline void open_top_card(Card& card,GdkMonitor* monitor,const GdkRectangle& area,GtkWidget* entry=nullptr) {
+    int x,y; gtk_window_get_position(GTK_WINDOW(state.window),&x,&y);
+#ifdef KALWER_HAVE_LAYER_SHELL
+    if (gtk_layer_is_supported()) {
+        x=area.x+(area.width-kWindowWidth)/2; y=area.y+(area.height-kWindowHeight)/2;
+    }
+#endif
+    int width=card.layout==Layout::wide?kSearchWidth-28:300;
+    x=std::clamp(x+int(kSearchX)+14,area.x,std::max(area.x,area.x+area.width-width));
+    y=std::max(area.y,y+int(kSearchY)+update_banner.offset()-46);
+    card.open(monitor,x,y,width,46,entry);
+}
 struct Timer {
     Card top,side;
     kalwer::delaypress::Input input;
@@ -223,7 +308,6 @@ struct Timer {
             }
         }
     }
-    static double ease(double v) { return (1-std::cos(G_PI*std::clamp(v,0.,1.)))/2; }
     void open_top(Layout layout,const std::string& message,const std::string& image) {
         top.layout=layout; top.title=message; top.icon=image; top.progress=0;
         if (!image.empty() && image!="timer" && image!="kalwer" && image!="clipboard") {
@@ -231,16 +315,7 @@ struct Timer {
                 top.custom_icon=gdk_pixbuf_new_from_file_at_scale(image.c_str(),64,64,TRUE,nullptr);
             else top.custom_icon=gtk_icon_theme_load_icon(state.icon_theme,image.c_str(),48,GTK_ICON_LOOKUP_FORCE_SIZE,nullptr);
         }
-        int x,y; gtk_window_get_position(GTK_WINDOW(state.window),&x,&y);
-#ifdef KALWER_HAVE_LAYER_SHELL
-        if (gtk_layer_is_supported()) {
-            x=area.x+(area.width-kWindowWidth)/2; y=area.y+(area.height-kWindowHeight)/2;
-        }
-#endif
-        int width=layout==Layout::wide?kSearchWidth-28:300;
-        x=std::clamp(x+int(kSearchX)+14,area.x,std::max(area.x,area.x+area.width-width));
-        y=std::max(area.y,y+int(kSearchY)+update_banner.offset()-46);
-        top.open(monitor,x,y,width,46);
+        open_top_card(top,monitor,area);
     }
 };
 inline Timer timer;

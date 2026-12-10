@@ -16,6 +16,7 @@
 #include <gtk/gtk.h>
 #include "elevation_linux.hpp"
 #include <glib/gstdio.h>
+#include <gio/gunixsocketaddress.h>
 #include <json-glib/json-glib.h>
 #include "notes_client.hpp"
 #include <pango/pangocairo.h>
@@ -26,6 +27,7 @@
 #include <atomic>
 #include <cctype>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstdint>
 #include <iomanip>
@@ -85,9 +87,9 @@ constexpr int kQueryLimit = 512;
 constexpr int kOutputWidth = 320;
 constexpr int kOutputHeight = 378;
 #ifdef KALWER_LOCAL_BUILD
-constexpr const char* kKalwerVersion = "0.13.9+local.1";
+constexpr const char* kKalwerVersion = "0.13.10+local.1";
 #else
-constexpr const char* kKalwerVersion = "0.13.9";
+constexpr const char* kKalwerVersion = "0.13.10";
 #endif
 constexpr const char* kLatestReleaseUrl =
     "https://github.com/aridlin/kalwer/releases/latest";
@@ -1591,12 +1593,15 @@ void schedule_query(guint delay_ms) {
 }
 
 void ensure_animation();
+void show_popup();
 
 #include "notification_gtk.hpp"
 
+GSocketService* sudo_prompt_service = nullptr;
+
 void finish_hide_kalwer() {
     state.closing = false;
-    if ((state.resident || notice::timer.source) && state.window) {
+    if ((state.resident || notice::timer.source || sudo_prompt_service) && state.window) {
         gtk_widget_hide(state.window);
     } else if (state.app) {
         g_application_quit(G_APPLICATION(state.app));
@@ -1618,6 +1623,141 @@ void hide_kalwer() {
     state.reveal_visual = 1.0;
     state.closing_us = g_get_monotonic_time();
     ensure_animation();
+}
+
+namespace sudo_prompt {
+notice::Card card;
+GtkWidget* password = nullptr;
+GSocketConnection* connection = nullptr;
+GSource* disconnect_source = nullptr;
+guint hide_source = 0;
+std::string directory, socket_path;
+
+void stop_hide_timer() {
+    if (hide_source) g_source_remove(hide_source);
+    hide_source = 0;
+}
+
+void close(bool submit, bool dismiss = true) {
+    if (disconnect_source) {
+        g_source_destroy(disconnect_source);
+        g_clear_pointer(&disconnect_source, g_source_unref);
+    }
+    if (connection && submit) {
+        auto* output = g_io_stream_get_output_stream(G_IO_STREAM(connection));
+        const char* text = gtk_entry_get_text(GTK_ENTRY(password));
+        if (g_output_stream_write_all(output, text, std::strlen(text), nullptr, nullptr, nullptr))
+            g_output_stream_write_all(output, "\n", 1, nullptr, nullptr, nullptr);
+    }
+    if (connection) {
+        g_io_stream_close(G_IO_STREAM(connection), nullptr, nullptr);
+        g_clear_object(&connection);
+    }
+    if (password) {
+        gtk_entry_set_text(GTK_ENTRY(password), "");
+        gtk_widget_set_sensitive(password, FALSE);
+        if (state.window) gtk_window_set_accept_focus(GTK_WINDOW(state.window), TRUE);
+    }
+    if (dismiss && password) card.slide(false);
+    else card.close();
+    password = nullptr;
+    if (dismiss) hide_kalwer();
+}
+
+void show(GSocketConnection* peer, const char* prompt) {
+    if (connection || !state.window || state.output_window) return;
+    stop_hide_timer();
+    if (state.closing || !gtk_widget_get_visible(state.window)) show_popup();
+    auto* monitor = kalwer::popup_monitor(GTK_WINDOW(state.window));
+    if (!monitor) return;
+    GdkRectangle area{};
+    gdk_monitor_get_workarea(monitor, &area);
+    connection = G_SOCKET_CONNECTION(g_object_ref(peer));
+    password = gtk_entry_new();
+    gtk_entry_set_visibility(GTK_ENTRY(password), FALSE);
+    gtk_entry_set_input_purpose(GTK_ENTRY(password), GTK_INPUT_PURPOSE_PASSWORD);
+    gtk_entry_set_max_length(GTK_ENTRY(password), 1024);
+    const char* label = !*prompt || g_str_has_prefix(prompt, "[sudo] password for ") ? "Password" : prompt;
+    atk_object_set_name(gtk_widget_get_accessible(password), label);
+    auto* css = gtk_css_provider_new();
+    gtk_css_provider_load_from_data(css,
+        "entry { background: transparent; color: #cfe3d2; border: 0; box-shadow: none; "
+        "padding: 0; min-height: 18px; font-family: 'JetBrains Mono', monospace; font-size: 14px; "
+        "letter-spacing: 4px; }", -1, nullptr);
+    gtk_style_context_add_provider(gtk_widget_get_style_context(password), GTK_STYLE_PROVIDER(css),
+                                   GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+    g_object_unref(css);
+    g_signal_connect(password, "activate", G_CALLBACK(+[](GtkEntry*, gpointer) { close(true); }), nullptr);
+    g_signal_connect(password, "key-press-event",
+        G_CALLBACK(+[](GtkWidget*, GdkEventKey* event, gpointer) -> gboolean {
+            if (event->keyval != GDK_KEY_Escape) return FALSE;
+            close(false);
+            return TRUE;
+        }), nullptr);
+    card.layout = state.notice_wide ? notice::Layout::wide : notice::Layout::compact;
+    card.icon = "kalwer";
+    card.title = label;
+    card.progress = 0;
+    gtk_window_set_accept_focus(GTK_WINDOW(state.window), FALSE);
+    notice::open_top_card(card, monitor, area, password);
+    card.slide(true);
+    g_signal_connect(card.window, "delete-event",
+        G_CALLBACK(+[](GtkWidget*, GdkEvent*, gpointer) -> gboolean { close(false); return TRUE; }), nullptr);
+    disconnect_source = g_socket_create_source(g_socket_connection_get_socket(connection),
+                                               GIOCondition(G_IO_ERR | G_IO_HUP), nullptr);
+    g_source_set_callback(disconnect_source, G_SOURCE_FUNC(+[](GSocket*, GIOCondition, gpointer) -> gboolean {
+        close(false);
+        return G_SOURCE_REMOVE;
+    }), nullptr, nullptr);
+    g_source_attach(disconnect_source, nullptr);
+}
+
+void cleanup() {
+    stop_hide_timer();
+    close(false, false);
+    if (sudo_prompt_service) {
+        g_socket_listener_close(G_SOCKET_LISTENER(sudo_prompt_service));
+        g_clear_object(&sudo_prompt_service);
+    }
+    if (!socket_path.empty()) g_unlink(socket_path.c_str());
+    if (!directory.empty()) g_rmdir(directory.c_str());
+    socket_path.clear();
+    directory.clear();
+}
+
+bool listen() {
+    if (sudo_prompt_service) return true;
+    gchar* private_dir = g_dir_make_tmp("kalwer-sudo.XXXXXX", nullptr);
+    if (!private_dir) return false;
+    directory = private_dir;
+    g_free(private_dir);
+    socket_path = directory + "/prompt";
+    auto* address = g_unix_socket_address_new(socket_path.c_str());
+    sudo_prompt_service = g_socket_service_new();
+    const bool ready = g_socket_listener_add_address(G_SOCKET_LISTENER(sudo_prompt_service), address,
+        G_SOCKET_TYPE_STREAM, G_SOCKET_PROTOCOL_DEFAULT, nullptr, nullptr, nullptr);
+    g_object_unref(address);
+    if (!ready) {
+        cleanup();
+        return false;
+    }
+    g_signal_connect(sudo_prompt_service, "incoming",
+        G_CALLBACK(+[](GSocketService*, GSocketConnection* peer, GObject*, gpointer) -> gboolean {
+            auto* input = g_data_input_stream_new(g_io_stream_get_input_stream(G_IO_STREAM(peer)));
+            g_data_input_stream_read_line_async(input, G_PRIORITY_DEFAULT, nullptr,
+                +[](GObject* object, GAsyncResult* result, gpointer data) {
+                    auto* peer = G_SOCKET_CONNECTION(data);
+                    gchar* text = g_data_input_stream_read_line_finish_utf8(G_DATA_INPUT_STREAM(object),
+                        result, nullptr, nullptr);
+                    if (text) show(peer, text);
+                    g_free(text);
+                    g_object_unref(peer);
+                }, g_object_ref(peer));
+            g_object_unref(input);
+            return TRUE;
+        }), nullptr);
+    return true;
+}
 }
 
 CommandJob* find_job(const std::string& session) {
@@ -1665,7 +1805,8 @@ void kill_tmux_session(const std::string& session) {
     if (error) g_error_free(error);
 }
 
-std::string create_command_job(const std::string& command) {
+std::string create_command_job(const std::string& command, const std::string& elevated_command = {}) {
+    const bool background = !elevated_command.empty();
     const std::string runtime_directory =
         std::string(g_get_user_runtime_dir()) + "/kalwer";
     if (g_mkdir_with_parents(runtime_directory.c_str(), 0700) != 0) return {};
@@ -1675,14 +1816,31 @@ std::string create_command_job(const std::string& command) {
     const std::string status_path = runtime_directory + "/" + session + ".status";
     const std::string background_path = runtime_directory + "/" + session + ".background";
     const std::string command_path = runtime_directory + "/" + session + ".command";
+    if (background && !g_file_set_contents(background_path.c_str(), "1\n", -1, nullptr))
+        return {};
     g_file_set_contents(command_path.c_str(), command.c_str(), -1, nullptr);
 
     gchar* quoted_command = g_shell_quote(command.c_str());
+    gchar* quoted_invocation = g_shell_quote((background ? elevated_command : command).c_str());
     gchar* quoted_status = g_shell_quote(status_path.c_str());
     gchar* quoted_background = g_shell_quote(background_path.c_str());
-    const std::string wrapper =
+    std::string environment;
+    if (background) {
+        // A detached session may reuse a tmux server from another display.
+        for (const char* name : {"DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR",
+                                 "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS", "GDK_BACKEND"}) {
+            if (const char* value = g_getenv(name)) {
+                gchar* quoted = g_shell_quote(value);
+                environment += "export " + std::string(name) + "=" + quoted + "; ";
+                g_free(quoted);
+            } else {
+                environment += "unset " + std::string(name) + "; ";
+            }
+        }
+    }
+    const std::string wrapper = environment +
         "kalwer_command=" + std::string(quoted_command) + "; "
-        "( eval -- \"$kalwer_command\" ); kalwer_status=$?; "
+        "( eval -- " + std::string(quoted_invocation) + " ); kalwer_status=$?; "
         "print -r -- $kalwer_status >| " + std::string(quoted_status) + "; "
         "if [[ -e " + std::string(quoted_background) + " ]]; then "
         "if (( kalwer_status == 0 )); then "
@@ -1695,6 +1853,7 @@ std::string create_command_job(const std::string& command) {
         "tmux set-option -p -t \"$TMUX_PANE\" remain-on-exit on; "
         "else sleep 2.2; fi; exit $kalwer_status";
     g_free(quoted_command);
+    g_free(quoted_invocation);
     g_free(quoted_status);
     g_free(quoted_background);
 
@@ -1722,7 +1881,11 @@ std::string create_command_job(const std::string& command) {
     const bool okay = spawned && g_spawn_check_wait_status(status, nullptr);
     if (error) g_error_free(error);
     g_free(error_output);
-    if (!okay) return {};
+    if (!okay) {
+        g_unlink(command_path.c_str());
+        if (background) g_unlink(background_path.c_str());
+        return {};
+    }
 
     gchar* option_argv[] = {
         const_cast<gchar*>("tmux"),
@@ -1745,7 +1908,7 @@ std::string create_command_job(const std::string& command) {
                                           G_SPAWN_STDERR_TO_DEV_NULL),
                  nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
 
-    state.jobs.push_back({session, command, status_path, background_path, false});
+    state.jobs.push_back({session, command, status_path, background_path, background});
     return session;
 }
 
@@ -2349,7 +2512,8 @@ void start_command_popup(const std::string& command, const std::string& existing
 }
 
 void dismiss_popup() {
-    if (state.output_window) close_output_and_kalwer();
+    if (sudo_prompt::password) sudo_prompt::close(false);
+    else if (state.output_window) close_output_and_kalwer();
     else hide_kalwer();
 }
 
@@ -2958,13 +3122,33 @@ void show_settings_window() {
     gtk_window_present(GTK_WINDOW(state.settings_window));
 }
 
+void start_elevated_command(const std::string& command) {
+    if (command.empty() || state.output_window || sudo_prompt::password || sudo_prompt::hide_source) return;
+    gchar* executable = g_file_read_link("/proc/self/exe", nullptr);
+    const std::string session = executable && sudo_prompt::listen()
+        ? create_command_job(command, kalwer::sudo_command(command, executable, sudo_prompt::socket_path))
+        : std::string{};
+    g_free(executable);
+    if (session.empty()) {
+        open_popup({"SUDO", "Could not start the background terminal. Check that tmux is installed."});
+        return;
+    }
+    // Cached credentials may let sudo start without opening a password card.
+    sudo_prompt::hide_source = g_timeout_add(450, +[](gpointer) -> gboolean {
+        sudo_prompt::hide_source = 0;
+        hide_kalwer();
+        return G_SOURCE_REMOVE;
+    }, nullptr);
+}
+
 void launch_app_with_sudo(const Result& result) {
     const auto command = kalwer::desktop_command(result.identifier);
     if (command.empty()) open_popup({"SUDO", "Could not resolve an executable command for this desktop entry."});
-    else start_command_popup(kalwer::sudo_command(command));
+    else start_elevated_command(command);
 }
 
 void activate_selection(bool elevated = false) {
+    if (sudo_prompt::password) return;
     if (state.selection < 0 || state.selection >= static_cast<int>(state.results.size())) return;
     const Result result = state.results[state.selection];
     if (result.provider == "kalwer-notes") { notes_activate(result); return; }
@@ -2976,6 +3160,7 @@ void activate_selection(bool elevated = false) {
         g_signal_emit_by_name(state.entry,"changed");return;
     }
     if (result.provider == "kalwer-category-app") {
+        if (elevated) { launch_app_with_sudo(result); return; }
         auto* app=g_desktop_app_info_new(result.identifier.c_str());GError* error=nullptr;
         if(app && g_app_info_launch(G_APP_INFO(app),nullptr,nullptr,&error))hide_kalwer();
         else open_popup({"APPLICATION",error?error->message:"Application is no longer installed."});
@@ -3095,7 +3280,9 @@ void activate_selection(bool elevated = false) {
         return;
     }
     if (result.provider == "kalwer-command") {
-        start_command_popup(elevated ? kalwer::sudo_command(trim_copy(result.identifier)) : trim_copy(result.identifier));
+        const auto command = trim_copy(result.identifier);
+        if (elevated) start_elevated_command(command);
+        else start_command_popup(command);
         return;
     }
     if (result.provider == "kalwer-google") {
@@ -3676,7 +3863,8 @@ void focus_launcher_input() {
 }
 
 gboolean focus_kalwer(gpointer) {
-    if (!state.window || !gtk_widget_get_visible(state.window) || state.closing || state.blur_source || state.output_window) {
+    if (!state.window || !gtk_widget_get_visible(state.window) || state.closing || state.blur_source || state.output_window ||
+        sudo_prompt::password) {
         return G_SOURCE_REMOVE;
     }
     const char* selector = "title:^Kalwer$";
@@ -3814,7 +4002,8 @@ void activate(GtkApplication* app, gpointer) {
         if (!state.hide_on_blur || state.blur_source) return FALSE;
         state.blur_source=g_timeout_add(40,+[](gpointer)->gboolean {
             state.blur_source=0;
-            if (!state.window || !gtk_widget_get_visible(state.window) || !state.hide_on_blur) return G_SOURCE_REMOVE;
+            if (!state.window || !gtk_widget_get_visible(state.window) || !state.hide_on_blur ||
+                sudo_prompt::password) return G_SOURCE_REMOVE;
             GList* windows=gtk_window_list_toplevels();
             bool owned_focus=false;
             for (GList* it=windows;it;it=it->next)
@@ -3921,6 +4110,7 @@ void activate(GtkApplication* app, gpointer) {
 
 void cleanup() {
     if (state.blur_source) g_source_remove(state.blur_source);
+    sudo_prompt::cleanup();
     notice::timer.clear();
     stop_query();
     if (state.query_delay_source) g_source_remove(state.query_delay_source);
@@ -3931,9 +4121,41 @@ void cleanup() {
     state.icons.clear();
 }
 
+int run_sudo_askpass(const char* path, const char* prompt) {
+    auto* address = g_unix_socket_address_new(path);
+    auto* client = g_socket_client_new();
+    auto* connection = g_socket_client_connect(client, G_SOCKET_CONNECTABLE(address), nullptr, nullptr);
+    g_object_unref(client);
+    g_object_unref(address);
+    if (!connection) return EXIT_FAILURE;
+
+    auto* output = g_io_stream_get_output_stream(G_IO_STREAM(connection));
+    const auto request = std::string(prompt) + "\n";
+    int status = EXIT_FAILURE;
+    if (g_output_stream_write_all(output, request.data(), request.size(), nullptr, nullptr, nullptr)) {
+        auto* input = g_io_stream_get_input_stream(G_IO_STREAM(connection));
+        char buffer[1024];
+        bool submitted = false;
+        gssize size;
+        // Sudo connects this stdout to its private askpass pipe.
+        while ((size = g_input_stream_read(input, buffer, sizeof(buffer), nullptr, nullptr)) > 0) {
+            submitted = std::fwrite(buffer, 1, size, stdout) == static_cast<size_t>(size);
+            explicit_bzero(buffer, sizeof(buffer));
+            if (!submitted) break;
+        }
+        if (size == 0 && submitted && std::fflush(stdout) == 0) status = EXIT_SUCCESS;
+    }
+    g_object_unref(connection);
+    return status;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 2) {
+        if (const char* path = g_getenv("KALWER_SUDO_PROMPT")) return run_sudo_askpass(path, argv[1]);
+    }
+
     load_favorites();
     load_settings();
     std::vector<char*> filtered_arguments;

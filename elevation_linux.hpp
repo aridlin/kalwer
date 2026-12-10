@@ -2,9 +2,17 @@
 #include <gio/gdesktopappinfo.h>
 #include <string>
 namespace kalwer {
-inline std::string sudo_command(const std::string& command) {
+inline std::string sudo_command(const std::string& command, const std::string& askpass,
+                                const std::string& prompt_socket) {
+    gchar* quoted_askpass = g_shell_quote(askpass.c_str());
+    gchar* quoted_socket = g_shell_quote(prompt_socket.c_str());
     gchar* quoted = g_shell_quote(command.c_str());
-    std::string result = "sudo --preserve-env=DISPLAY,WAYLAND_DISPLAY,XDG_RUNTIME_DIR,XAUTHORITY -- /bin/sh -c " + std::string(quoted);
+    std::string result = "SUDO_ASKPASS=" + std::string(quoted_askpass) +
+        " KALWER_SUDO_PROMPT=" + quoted_socket +
+        " sudo -A --preserve-env=DISPLAY,WAYLAND_DISPLAY,XDG_RUNTIME_DIR,XAUTHORITY -- /bin/sh -c " +
+        quoted;
+    g_free(quoted_askpass);
+    g_free(quoted_socket);
     g_free(quoted);
     return result;
 }
