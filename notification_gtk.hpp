@@ -1,12 +1,16 @@
 // Included by the GTK host after its theme and launcher drawing helpers.
 namespace notice {
 enum class Layout { compact, wide };
+// Button cards host a GTK action row and use on-demand focus at the screen edge.
+enum class Content { passive, input, buttons };
 inline double ease(double v) { return (1-std::cos(G_PI*std::clamp(v,0.,1.)))/2; }
 
 struct Card {
     GtkWidget* window = nullptr;
     GtkWidget* input_overlay = nullptr;
     std::string title, detail, icon, upcoming_key;
+    Content content = Content::passive;
+    void (*draw_symbol)(cairo_t*, double, double, double) = nullptr;
     bool side=false, interactive=false;
     Layout layout=Layout::compact;
     double progress=0, ring=0;
@@ -34,7 +38,7 @@ struct Card {
                 const double duration=card->slide_to?200000.:170000.;
                 const double elapsed=(gdk_frame_clock_get_frame_time(clock)-card->slide_start)/duration;
                 card->progress=std::lerp(card->slide_from,card->slide_to,ease(elapsed));
-                gtk_widget_queue_allocate(card->input_overlay);
+                if (card->input_overlay) gtk_widget_queue_allocate(card->input_overlay);
                 gtk_widget_queue_draw(card->window);
                 if (elapsed<1) return G_SOURCE_CONTINUE;
                 card->slide_tick=0;
@@ -69,8 +73,9 @@ struct Card {
             pango_layout_get_pixel_extents(marker,&ink,nullptr);
             cairo_move_to(cr,33-ink.x-ink.width/2.,37-ink.y-ink.height/2.);
             theme_source_rgba(cr,.80,.94,.84,1);
-            pango_cairo_show_layout(cr,marker);
-            const bool has_detail=number || !detail.empty();
+            if (draw_symbol) draw_symbol(cr,22,26,22);
+            else pango_cairo_show_layout(cr,marker);
+            const bool has_detail=number || !detail.empty() || content==Content::buttons;
             const double title_center=has_detail ? 27 : h/2.;
             auto* title_font=pango_font_description_from_string("JetBrains Mono SemiBold 11");
             pango_layout_set_font_description(marker,title_font);
@@ -105,9 +110,10 @@ struct Card {
                 theme_source_rgba(cr,.40,.54,.45,1); cairo_set_line_width(cr,1); cairo_stroke(cr);
                 draw_layout(cr,"Esc",69,41,"JetBrains Mono 8",.80,.94,.84);
                 draw_layout(cr,"to cancel",102,40,"JetBrains Mono 9",.66,.79,.70);
-            } else draw_layout(cr,detail,65,40,"JetBrains Mono 9",.66,.79,.70);
+            } else if (!detail.empty()) draw_layout(cr,detail,65,40,"JetBrains Mono 9",.66,.79,.70);
         } else {
-            if (icon=="timer") {
+            if (draw_symbol) draw_symbol(cr,13,12,22);
+            else if (icon=="timer") {
                 cairo_set_line_width(cr,1.8); theme_source_rgba(cr,.65,.92,.74,1);
                 cairo_arc(cr,24,24,8,0,2*G_PI); cairo_stroke(cr);
                 cairo_move_to(cr,21,12); cairo_line_to(cr,27,12);
@@ -137,19 +143,25 @@ struct Card {
         }
     }
     GdkPixbuf* custom_icon=nullptr;
-    void open(GdkMonitor* monitor,int x,int y,int width,int height,GtkWidget* entry=nullptr) {
+    void open(GdkMonitor* monitor,int x,int y,int width,int height,GtkWidget* widget=nullptr, Content kind=Content::input) {
         close();
-        interactive=entry!=nullptr;
-        window=gtk_window_new(entry?GTK_WINDOW_TOPLEVEL:GTK_WINDOW_POPUP);
+        content=widget?kind:Content::passive;
+        interactive=widget!=nullptr;
+        const bool keyboard=interactive && !side;
+        window=gtk_window_new(widget?GTK_WINDOW_TOPLEVEL:GTK_WINDOW_POPUP);
         auto* win=GTK_WINDOW(window);
-        gtk_window_set_title(win,entry?"Kalwer sudo":side?"Kalwer countdown":"Kalwer notification");
-        gtk_window_set_accept_focus(win,entry!=nullptr);
-        gtk_window_set_focus_on_map(win,entry!=nullptr);
-        if (entry) {
+        const char* window_title = "Kalwer notification";
+        if (content==Content::buttons) window_title = "Kalwer actions";
+        else if (content==Content::input) window_title = "Kalwer sudo";
+        else if (side) window_title = "Kalwer countdown";
+        gtk_window_set_title(win,window_title);
+        gtk_window_set_accept_focus(win,interactive);
+        gtk_window_set_focus_on_map(win,keyboard);
+        if (widget) {
             gtk_window_set_icon_name(win,"kalwer");
             gtk_window_set_decorated(win,FALSE);
             gtk_window_set_resizable(win,FALSE);
-            gtk_window_set_modal(win,TRUE);
+            gtk_window_set_modal(win,keyboard);
             gtk_window_set_skip_taskbar_hint(win,TRUE);
             gtk_window_set_skip_pager_hint(win,TRUE);
         }
@@ -161,7 +173,9 @@ struct Card {
         if (gtk_layer_is_supported()) {
             gtk_layer_init_for_window(win); gtk_layer_set_monitor(win,monitor);
             gtk_layer_set_layer(win,GTK_LAYER_SHELL_LAYER_OVERLAY);
-            gtk_layer_set_keyboard_mode(win,entry?GTK_LAYER_SHELL_KEYBOARD_MODE_EXCLUSIVE:GTK_LAYER_SHELL_KEYBOARD_MODE_NONE);
+            const auto keyboard_mode=keyboard?GTK_LAYER_SHELL_KEYBOARD_MODE_EXCLUSIVE:
+                interactive?GTK_LAYER_SHELL_KEYBOARD_MODE_ON_DEMAND:GTK_LAYER_SHELL_KEYBOARD_MODE_NONE;
+            gtk_layer_set_keyboard_mode(win,keyboard_mode);
             gtk_layer_set_anchor(win,GTK_LAYER_SHELL_EDGE_LEFT,TRUE);
             gtk_layer_set_anchor(win,GTK_LAYER_SHELL_EDGE_TOP,TRUE);
             GdkRectangle bounds{}; gdk_monitor_get_geometry(monitor,&bounds);
@@ -171,26 +185,28 @@ struct Card {
         } else
 #endif
         {
-            if (entry) gtk_window_set_transient_for(win,GTK_WINDOW(state.window));
+            if (keyboard) gtk_window_set_transient_for(win,GTK_WINDOW(state.window));
             gtk_window_move(win,x,y);
         }
         (void)monitor;
         GtkWidget* drawing=window;
-        if (entry) {
+        if (widget) {
             input_overlay=gtk_overlay_new();
             drawing=gtk_drawing_area_new();
             gtk_container_add(GTK_CONTAINER(input_overlay),drawing);
-            gtk_overlay_add_overlay(GTK_OVERLAY(input_overlay),entry);
+            gtk_overlay_add_overlay(GTK_OVERLAY(input_overlay),widget);
             g_signal_connect(input_overlay,"get-child-position",
                 G_CALLBACK((+[](GtkOverlay* overlay,GtkWidget* child,GdkRectangle* allocation,gpointer data)->gboolean {
                     auto* card=static_cast<Card*>(data);
                     const int height=gtk_widget_get_allocated_height(GTK_WIDGET(overlay));
                     const int width=gtk_widget_get_allocated_width(GTK_WIDGET(overlay));
-                    const int left=card->content_left();
+                    const int left=card->content==Content::buttons?(card->side?65:12):card->content_left();
                     int natural;
                     gtk_widget_get_preferred_height(child,nullptr,&natural);
-                    *allocation={left,height-3-natural+int(std::lround(card->offset(height))),
-                                 std::max(1,width-left-10),natural};
+                    const int x=left+(card->side?int(std::lround(card->offset(width))):0);
+                    const int y=height-(card->content==Content::buttons?10:3)-natural+
+                                (card->side?0:int(std::lround(card->offset(height))));
+                    *allocation={x,y,std::max(1,width-left-10),natural};
                     return TRUE;
                 })),this);
             gtk_container_add(GTK_CONTAINER(window),input_overlay);
@@ -199,27 +215,32 @@ struct Card {
             static_cast<Card*>(self)->draw(cr); return TRUE;
         }),this);
         gtk_widget_realize(window);
-        if (entry) {
+        if (widget) {
             gtk_widget_show_all(window);
-            gtk_window_present(win);
-            gtk_widget_grab_focus(entry);
+            if (keyboard) {
+                gtk_window_present(win);
+                gtk_widget_grab_focus(widget);
+            }
         } else {
             gdk_window_set_pass_through(gtk_widget_get_window(window),TRUE);
             gtk_widget_show(window);
         }
     }
 };
-inline void open_top_card(Card& card,GdkMonitor* monitor,const GdkRectangle& area,GtkWidget* entry=nullptr) {
+inline void open_top_card(Card& card,GdkMonitor* monitor,const GdkRectangle& area,GtkWidget* widget=nullptr,
+                          Content kind=Content::input) {
     int x,y; gtk_window_get_position(GTK_WINDOW(state.window),&x,&y);
 #ifdef KALWER_HAVE_LAYER_SHELL
     if (gtk_layer_is_supported()) {
         x=area.x+(area.width-kWindowWidth)/2; y=area.y+(area.height-kWindowHeight)/2;
     }
 #endif
-    int width=card.layout==Layout::wide?kSearchWidth-28:300;
+    int width=kind==Content::buttons?std::min(area.width,int(kSearchWidth)-28):
+              card.layout==Layout::wide?kSearchWidth-28:300;
+    const int height=kind==Content::buttons?82:46;
     x=std::clamp(x+int(kSearchX)+14,area.x,std::max(area.x,area.x+area.width-width));
-    y=std::max(area.y,y+int(kSearchY)+update_banner.offset()-46);
-    card.open(monitor,x,y,width,46,entry);
+    y=std::max(area.y,y+int(kSearchY)+update_banner.offset()-height);
+    card.open(monitor,x,y,width,height,widget,kind);
 }
 struct Timer {
     Card top,side;
