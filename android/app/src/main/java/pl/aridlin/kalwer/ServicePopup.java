@@ -103,11 +103,12 @@ final class ServicePopup extends Dialog {
             .anchor(root);
     root.setBackground(new android.graphics.drawable.Drawable() {
       final Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG);
-      final Paint press = memes ? ditherPress() : null;
+      final Bitmap press = memes ? ditherPress() : null;
+      final Paint pressPaint = new Paint();
       final int[] at = new int[2];
       public void draw(Canvas c) {
         if (press != null) {
-          c.drawRect(getBounds(), press);
+          c.drawBitmap(press, null, getBounds(), pressPaint);
           return;
         }
         if (Appearance.popupMode > 0 && snapshot != null &&
@@ -212,24 +213,27 @@ final class ServicePopup extends Dialog {
   int dp(int n) {
     return Math.round(n * activity.getResources().getDisplayMetrics().density);
   }
-  private Paint ditherPress() {
-    // Rising stripe, density three, from BotFury's Dumb-ass Dither atlas.
-    int[] stripe = {21, 138, 69, 162, 81, 168, 84, 42};
-    int size = 16;
-    int[] pixels = new int[size * size];
-    for (int y = 0; y < size; y++)
-      for (int x = 0; x < size; x++)
-        pixels[y * size + x] = (stripe[y / 2] & (1 << (x / 2))) != 0
-                                   ? 0xff43231b : 0xff191815;
-    Bitmap tile = Bitmap.createBitmap(pixels, size, size, Bitmap.Config.ARGB_8888);
-    BitmapShader shader = new BitmapShader(tile, Shader.TileMode.REPEAT, Shader.TileMode.REPEAT);
-    float density = activity.getResources().getDisplayMetrics().density;
-    Matrix scale = new Matrix();
-    scale.setScale(density, density);
-    shader.setLocalMatrix(scale);
-    Paint paint = new Paint();
-    paint.setShader(shader);
-    return paint;
+  private Bitmap ditherPress() {
+    // Rising row and backdrop bands adapted from Signal Geometry's Dither Press.
+    int[] stripeOrder = {0, 4, 2, 6, 1, 5, 3, 7};
+    int width = 240, height = 256;
+    int[] pixels = new int[width * height];
+    for (int y = 0; y < height; y++) {
+      double v = (double) y / height;
+      for (int x = 0; x < width; x++) {
+        double u = (double) x / width;
+        double cut = u - .48 * v;
+        double tone = .05 + .26 * u + .14 * v;
+        if (cut > .44 && cut < .72)
+          tone = .48 + .32 * (cut - .44) / .28;
+        if (u + .60 * v > 1.12)
+          tone = .78 - .29 * v;
+        int density = (int) Math.round(8 * tone);
+        pixels[y * width + x] = stripeOrder[(x + y) % 8] < density
+                                   ? 0xff195b36 : 0xff031a10;
+      }
+    }
+    return Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888);
   }
   int color() { return 0xff000000 | Appearance.ACCENT[Appearance.theme]; }
   TextView text(String s, int size) {

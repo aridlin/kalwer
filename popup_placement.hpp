@@ -20,8 +20,8 @@ inline GdkRectangle popup_beside_launcher(GdkRectangle area, GdkRectangle launch
             width, height};
 }
 
-inline double popup_corner_progress(double elapsed, double expansion_finished, bool game) {
-    if (!game) return 0.0;
+inline double popup_corner_progress(double elapsed, double expansion_finished, bool move_to_corner) {
+    if (!move_to_corner) return 0.0;
     const double t = std::clamp((elapsed - expansion_finished) / 420.0, 0.0, 1.0);
     // Smooth departure and arrival, after the line and unfolding have finished.
     return t < 0.5 ? 4.0 * t * t * t : 1.0 - std::pow(-2.0 * t + 2.0, 3.0) / 2.0;
@@ -49,36 +49,29 @@ inline GdkMonitor* popup_monitor(GtkWindow* launcher) {
 }
 
 struct PopupPlacement {
-    GtkWindow* launcher;
     GdkMonitor* monitor;
-    int anchor_x, anchor_y;
+    GdkPoint anchor;
     double progress = 0.0;
     bool layer = false;
-    bool right_edge = false;
+    GdkPoint reveal_offset{};
     int last_x = G_MININT, last_y = G_MININT;
-    ~PopupPlacement() { g_object_unref(launcher); g_object_unref(monitor); }
+    ~PopupPlacement() { g_object_unref(monitor); }
 };
 
 inline void move_popup(GtkWindow* window) {
     auto* placement = static_cast<PopupPlacement*>(g_object_get_data(G_OBJECT(window), "kalwer-popup-placement"));
     if (!placement || gtk_widget_in_destruction(GTK_WIDGET(window))) return;
-    GdkRectangle area{}, launcher{};
+    GdkRectangle area{};
     gdk_monitor_get_workarea(placement->monitor, &area);
-    gtk_window_get_size(placement->launcher, &launcher.width, &launcher.height);
-    if (placement->layer) {
-        // Native Wayland does not expose an xdg-toplevel's global position.
-        // Kalwer requests centered placement for its launcher.
-        launcher.x = area.x + (area.width - launcher.width) / 2;
-        launcher.y = area.y + (area.height - launcher.height) / 2;
-    } else {
-        gtk_window_get_position(placement->launcher, &launcher.x, &launcher.y);
-    }
     int width = 0, height = 0;
     gtk_window_get_size(window, &width, &height);
-    const auto beside = popup_beside_launcher(area, launcher, width, height,
-                                               placement->anchor_x, placement->anchor_y);
+    const auto anchor = placement->anchor;
+    const auto beside = popup_beside_launcher(area, {anchor.x, anchor.y, 0, 0},
+                                               width, height, 0, 0);
+    // Keep the line attached when the window needs to overlap the launcher to fit.
+    placement->reveal_offset = {anchor.x - beside.x, anchor.y - beside.y};
     const auto corner = popup_geometry(area, width, height);
-    const auto position = placement->right_edge ? corner : popup_interpolate(beside, corner, placement->progress);
+    const auto position = popup_interpolate(beside, corner, placement->progress);
     if (position.x == placement->last_x && position.y == placement->last_y) return;
     placement->last_x = position.x; placement->last_y = position.y;
 #ifdef KALWER_HAVE_LAYER_SHELL
@@ -98,16 +91,31 @@ inline void animate_popup_position(GtkWindow* window, double progress) {
     move_popup(window);
 }
 
-inline void place_output_popup(GtkWindow* window, GtkWindow* launcher, int anchor_x, int anchor_y, bool right_edge=false) {
+inline GdkPoint popup_reveal_offset(GtkWindow* window) {
+    auto* placement = static_cast<PopupPlacement*>(g_object_get_data(G_OBJECT(window), "kalwer-popup-placement"));
+    return placement ? placement->reveal_offset : GdkPoint{};
+}
+
+inline void place_output_popup(GtkWindow* window, GtkWindow* launcher, int anchor_x, int anchor_y) {
     GdkMonitor* monitor = popup_monitor(launcher);
     if (!monitor) return;
-    auto* placement = new PopupPlacement{GTK_WINDOW(g_object_ref(launcher)),
-        GDK_MONITOR(g_object_ref(monitor)), anchor_x, anchor_y};
-    placement->right_edge=right_edge;
+    // The launcher can be unmapped before the slide. Capture its position while visible.
+    GdkPoint origin{};
+    gtk_window_get_position(launcher, &origin.x, &origin.y);
+    auto* placement = new PopupPlacement{GDK_MONITOR(g_object_ref(monitor)),
+        {origin.x + anchor_x, origin.y + anchor_y}};
     g_object_set_data_full(G_OBJECT(window), "kalwer-popup-placement", placement,
         +[](gpointer data) { delete static_cast<PopupPlacement*>(data); });
 #ifdef KALWER_HAVE_LAYER_SHELL
     if (gtk_layer_is_supported()) {
+        // Native Wayland does not expose an xdg-toplevel's global position.
+        // Kalwer requests centered placement for its launcher.
+        GdkRectangle area{};
+        int width = 0, height = 0;
+        gdk_monitor_get_workarea(monitor, &area);
+        gtk_window_get_size(launcher, &width, &height);
+        placement->anchor = {area.x + (area.width - width) / 2 + anchor_x,
+                             area.y + (area.height - height) / 2 + anchor_y};
         placement->layer = true;
         gtk_layer_init_for_window(window);
         gtk_layer_set_namespace(window, "kalwer-command-output");

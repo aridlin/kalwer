@@ -1,5 +1,4 @@
 #pragma once
-#include "dither_press.hpp"
 #include "file_browser_gtk.hpp"
 #include <map>
 #include <memory>
@@ -542,22 +541,7 @@ inline GtkWidget *create(GtkWidget *host, bool meme,
   auto session = std::make_shared<Popup>(host, meme, std::move(close));
   session->root = files::create(host, "", session->close, false);
   if (meme) {
-    g_signal_connect(session->root, "draw", G_CALLBACK(+[](GtkWidget *widget, cairo_t *cr, gpointer) -> gboolean {
-      using namespace kalwer::dither_press;
-      auto surface = cairo_image_surface_create(CAIRO_FORMAT_RGB24, size, size);
-      std::memcpy(cairo_image_surface_get_data(surface), tile.data(), sizeof(tile));
-      cairo_surface_mark_dirty(surface);
-      cairo_save(cr);
-      cairo_set_source_surface(cr, surface, 0, 0);
-      cairo_pattern_set_extend(cairo_get_source(cr), CAIRO_EXTEND_REPEAT);
-      cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_NEAREST);
-      cairo_rectangle(cr, 0, 0, gtk_widget_get_allocated_width(widget),
-                      gtk_widget_get_allocated_height(widget));
-      cairo_fill(cr);
-      cairo_restore(cr);
-      cairo_surface_destroy(surface);
-      return FALSE;
-    }), nullptr);
+    gtk_style_context_add_class(gtk_widget_get_style_context(session->root), "kalwer-memes");
     auto action = [&](const char *label, GCallback callback) {
       auto button = gtk_button_new_with_label(label);
       gtk_box_pack_start(GTK_BOX(files::preview_actions), button, FALSE, FALSE, 0);

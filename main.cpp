@@ -3,6 +3,7 @@
 #include "release_selection.hpp"
 #include "multiline_gtk.hpp"
 #include "popup_placement.hpp"
+#include "dither_press.hpp"
 #include "passive_koins.hpp"
 #include "calculator_format.hpp"
 #include "native_results.hpp"
@@ -2050,9 +2051,13 @@ gboolean on_output_draw(GtkWidget* widget, cairo_t* cr, gpointer) {
     const double detach_progress = ease_out_cubic_cpu((elapsed - detach_start) / 120.0);
     const double unfold_progress = ease_out_cubic_cpu(
         (elapsed - unfold_start) / state.popup_expand_ms);
-    const double line_start = 18.0 * detach_progress;
-    const double line_end = line_start + (width - 26.0) * line_progress;
-    constexpr double hinge_y = 18.0;
+    const auto reveal_offset = state.output_files && !state.output_closing
+        ? kalwer::popup_reveal_offset(GTK_WINDOW(state.output_window)) : GdkPoint{};
+    const double origin_x = std::clamp<double>(reveal_offset.x, 0.0, std::max(0.0, width - 8.0));
+    const double origin_y = std::clamp<double>(18.0 + reveal_offset.y, 0.0, canvas_height - 1.0);
+    const double line_start = std::lerp(origin_x, 18.0, detach_progress);
+    const double line_end = std::lerp(origin_x, width - 8.0, line_progress);
+    const double hinge_y = std::lerp(origin_y, 18.0, detach_progress);
 
     cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
     theme_source_rgba(cr, 0, 0, 0, 0);
@@ -2065,7 +2070,32 @@ gboolean on_output_draw(GtkWidget* widget, cairo_t* cr, gpointer) {
         cairo_rectangle(cr, line_start, hinge_y, width - line_start - 8.0,
                         height);
         theme_source_rgba(cr, 0.0, 0.075, 0.043, state.output_game ? .08 : .975);
-        if(state.output_files){cairo_new_path(cr);kalwer::files::surface_mask.paint(cr,line_start,hinge_y,width-line_start-8.,height);cairo_rectangle(cr,line_start,hinge_y,width-line_start-8.,height);}else cairo_fill_preserve(cr);
+        if (state.output_command == "/memes") {
+            static const auto surface = [] {
+                auto* image = cairo_image_surface_create(CAIRO_FORMAT_RGB24,
+                    kalwer::dither_press::width, kalwer::dither_press::height);
+                std::memcpy(cairo_image_surface_get_data(image), kalwer::dither_press::background.data(),
+                            sizeof(kalwer::dither_press::background));
+                cairo_surface_mark_dirty(image);
+                return std::unique_ptr<cairo_surface_t, decltype(&cairo_surface_destroy)>(
+                    image, cairo_surface_destroy);
+            }();
+            cairo_save(cr);
+            cairo_clip_preserve(cr);
+            cairo_translate(cr, line_start, hinge_y);
+            cairo_scale(cr, (width - line_start - 8.0) / kalwer::dither_press::width,
+                        (canvas_height - hinge_y - 6.0) / kalwer::dither_press::height);
+            cairo_set_source_surface(cr, surface.get(), 0, 0);
+            cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_NEAREST);
+            cairo_paint(cr);
+            cairo_restore(cr);
+        } else if (state.output_files) {
+            cairo_new_path(cr);
+            kalwer::files::surface_mask.paint(cr, line_start, hinge_y, width - line_start - 8.0, height);
+            cairo_rectangle(cr, line_start, hinge_y, width - line_start - 8.0, height);
+        } else {
+            cairo_fill_preserve(cr);
+        }
         if (signal) {
             cairo_new_path(cr);
             kalwer::signal_geometry::popup(SignalPaint{cr}, line_start, hinge_y,
@@ -2108,6 +2138,10 @@ gboolean output_animation_tick(GtkWidget*, GdkFrameClock*, gpointer) {
         return G_SOURCE_CONTINUE;
     }
     const double unfold_start = state.popup_line_ms + 170.0;
+    if (state.output_files && elapsed >= unfold_start && gtk_widget_get_visible(state.window)) {
+        state.hidden_us = g_get_monotonic_time();
+        gtk_widget_hide(state.window);
+    }
     if (state.output_canvas) gtk_widget_queue_draw(state.output_canvas);
     if (state.output_content) {
         const double unfold = ease_out_cubic_cpu(
@@ -2118,9 +2152,10 @@ gboolean output_animation_tick(GtkWidget*, GdkFrameClock*, gpointer) {
         gtk_widget_set_opacity(state.output_content, unfold > 0.0 ? 1.0 : 0.0);
     }
     const double expansion_finished = unfold_start + state.popup_expand_ms + 40.0;
+    const bool move_to_corner = state.output_files || state.output_game || state.output_fred;
     kalwer::animate_popup_position(GTK_WINDOW(state.output_window),
-        kalwer::popup_corner_progress(elapsed, expansion_finished, state.output_game != nullptr || state.output_fred != nullptr));
-    const double animation_finished = expansion_finished + ((state.output_game || state.output_fred) ? 420.0 : 0.0);
+        kalwer::popup_corner_progress(elapsed, expansion_finished, move_to_corner));
+    const double animation_finished = expansion_finished + (move_to_corner ? 420.0 : 0.0);
     if (elapsed < animation_finished) {
         return G_SOURCE_CONTINUE;
     }
@@ -2308,7 +2343,7 @@ void open_popup(const kalwer::PopupDocument& document, const std::string& sessio
     gtk_window_set_decorated(GTK_WINDOW(state.output_window), FALSE);
     kalwer::place_output_popup(GTK_WINDOW(state.output_window), GTK_WINDOW(state.window),
         static_cast<int>(kSearchX + kSearchWidth),
-        static_cast<int>(kSearchY + search_height() / 2.0 - 18.0),files);
+        static_cast<int>(kSearchY + search_height() / 2.0 - 18.0));
     gtk_window_set_keep_above(GTK_WINDOW(state.output_window), TRUE);
     gtk_window_set_skip_taskbar_hint(GTK_WINDOW(state.output_window), TRUE);
     gtk_window_set_skip_pager_hint(GTK_WINDOW(state.output_window), TRUE);
@@ -2440,6 +2475,7 @@ void open_popup(const kalwer::PopupDocument& document, const std::string& sessio
 
     GtkCssProvider* css = gtk_css_provider_new();
     gtk_css_provider_load_from_data(css,kalwer::theme_css(
+        "#kalwer-file-content.kalwer-memes scrolledwindow, #kalwer-file-content.kalwer-memes viewport { background: transparent; }"
         "#kalwer-output-content { background: #00130b; border-radius: 0; }"
         "#kalwer-output-content textview, #kalwer-output-content textview text { background: #00130b; color: #cfe3d2; font-family: monospace; font-size: 11px; }"
         "#kalwer-game-content #kalwer-output-header { background: transparent; }"
@@ -2486,6 +2522,7 @@ void open_popup(const kalwer::PopupDocument& document, const std::string& sessio
     }), nullptr);
     g_signal_connect(state.output_window, "destroy", G_CALLBACK(output_destroyed), nullptr);
 
+    state.output_opened_us = g_get_monotonic_time();
     gtk_widget_show_all(state.output_window);
     gtk_widget_set_visible(header,!files);
     gtk_widget_set_visible(copy, !game);
@@ -3194,7 +3231,7 @@ void activate_selection(bool elevated = false) {
         else if (name == "/file" || name=="/memes" || name=="/binup") {
             auto input=std::string(gtk_entry_get_text(GTK_ENTRY(state.entry)));
             open_popup({name,input.size()>name.size()?trim_copy(input.substr(name.size())):std::string{}},{},std::nullopt,false,true);
-            stop_query(); state.opening=state.closing=false; gtk_widget_hide(state.window);
+            stop_query(); state.opening=state.closing=false;
         }
         else if (name == "/fred") {
             open_popup({"FRED", ""}, {}, std::nullopt, true);
