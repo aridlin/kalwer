@@ -61,6 +61,8 @@ public final class MainActivity extends Activity {
     private SharedPreferences prefs;
     private FieldBackground root;
     private EditText query;
+    private LinearLayout searchPanel;
+    private TextView launcherNotice;
     private TextView status;
     private ListView list;
     private ResultAdapter adapter;
@@ -152,7 +154,7 @@ public final class MainActivity extends Activity {
     private static final String DOWNLOAD = "/ytdownload";
     private static final String DOWNLOAD_SERVER = "/ytdownload-server";
     private static final String DEFAULT_DOWNLOAD_SERVER = "https://prol.aridlin.pl/ytdownload/";
-    private static final String DOWNLOAD_UNAVAILABLE = "The download server is on from 08:00 to 22:30 Warsaw time.";
+    private static final String DOWNLOAD_UNAVAILABLE = "Download server is on 08:00–22:30 Warsaw time.";
     private boolean checkingDownload;
 
     private void configureDownload(String supplied, String link) {
@@ -221,10 +223,42 @@ public final class MainActivity extends Activity {
                 checkingDownload = false;
                 if (isDestroyed() || isFinishing() || !hasWindowFocus()) return;
                 if (available) launch(new Intent(Intent.ACTION_VIEW, destination));
-                else new AlertDialog.Builder(this).setTitle("Video download")
-                        .setMessage(DOWNLOAD_UNAVAILABLE).setPositiveButton("OK", null).show();
+                else showLauncherNotice(DOWNLOAD_UNAVAILABLE);
             });
         }, "Kalwer download check").start();
+    }
+
+    private void closeLauncherNotice() {
+        if (launcherNotice == null) return;
+        if (launcherNotice.getParent() instanceof ViewGroup container) container.removeView(launcherNotice);
+        launcherNotice = null;
+    }
+
+    private void showLauncherNotice(String message) {
+        closeLauncherNotice();
+        if (searchPanel == null || !searchPanel.isShown() || searchPanel.getWidth() == 0) return;
+        TextView body = text(message, 12, TEXT);
+        body.setPadding(dp(13), 0, dp(13), 0);
+        body.setMaxLines(2);
+        body.setBackground(panel(0xf4112c1e, 0xcc79d394).anchor(body));
+        body.setElevation(dp(6));
+        int height = dp(45);
+        int[] searchLocation = new int[2];
+        int[] rootLocation = new int[2];
+        searchPanel.getLocationInWindow(searchLocation);
+        root.getLocationInWindow(rootLocation);
+        FrameLayout.LayoutParams placement = new FrameLayout.LayoutParams(
+                searchPanel.getWidth(), height, Gravity.TOP | Gravity.LEFT);
+        placement.leftMargin = searchLocation[0] - rootLocation[0] - root.getPaddingLeft();
+        placement.topMargin = Math.max(0,
+                searchLocation[1] - rootLocation[1] - root.getPaddingTop() - height - dp(3));
+        root.addView(body, placement);
+        launcherNotice = body;
+        LauncherMotion.enter(body, 0, 7, .99f, 0, 180);
+        body.announceForAccessibility(message);
+        body.postDelayed(() -> {
+            if (launcherNotice == body) closeLauncherNotice();
+        }, 5500);
     }
 
     private static boolean downloadServerReady(String server) {
@@ -284,6 +318,7 @@ public final class MainActivity extends Activity {
     }
 
     @Override protected void onPause() {
+        closeLauncherNotice();
         if(gamePopup!=null)gamePopup.setResumed(false);
         pendingSubmit = null;
         prefs.edit().putString("query", query.getText().toString())
@@ -379,6 +414,7 @@ public final class MainActivity extends Activity {
         content.addView(header);
 
         LinearLayout search = new LinearLayout(this);
+        searchPanel = search;
         search.setGravity(Gravity.CENTER_VERTICAL);
         search.setBackground(signal ? new SignalDrawable(SignalDrawable.Surface.SEARCH, density)
                 : panel(0xd9001b0f, GREEN).anchor(search));
@@ -828,6 +864,7 @@ public final class MainActivity extends Activity {
         }catch(Exception e){Toast.makeText(this,"Could not read or write that config",Toast.LENGTH_LONG).show();}
     }
     @Override protected void onDestroy(){
+        closeLauncherNotice();
         if(servicePopup!=null){servicePopup.setOnDismissListener(null);servicePopup.dismiss();servicePopup=null;}
         if(filePopup!=null){filePopup.setOnDismissListener(null);filePopup.dismiss();filePopup=null;}
         if(gamePopup!=null){gamePopup.dismiss();gamePopup=null;}

@@ -143,6 +143,8 @@ std::wstring wide(const std::string& value) {
 std::string download_server = kalwer::video_download::default_server;
 bool startup_answered = false;
 HWND startup_prompt_window = nullptr;
+HWND launcher_notice_window = nullptr;
+std::wstring launcher_notice_text;
 
 std::filesystem::path local_data_directory() {
     PWSTR raw = nullptr;
@@ -2061,6 +2063,8 @@ kalwer::LatestWorker<DownloadCheck, DownloadCheck> download_worker([](DownloadCh
     return check;
 });
 
+void show_launcher_notice(const char* text);
+
 void open_video_download(bool configure) {
     const auto input = utf8(window_text(state.edit));
     const auto argument = kalwer::video_download::argument(input);
@@ -2068,10 +2072,10 @@ void open_video_download(bool configure) {
         if (auto endpoint = kalwer::video_download::endpoint(argument)) {
             download_server = std::move(*endpoint);
             save_settings();
-            open_popup({"VIDEO DOWNLOAD", "Download server saved."});
+            show_launcher_notice("Download server saved.");
             return;
         }
-        open_popup({"VIDEO DOWNLOAD", kalwer::video_download::setup});
+        show_launcher_notice(kalwer::video_download::setup);
         return;
     }
     download_worker.submit({download_server,
@@ -3788,8 +3792,16 @@ HRESULT position_and_resize() {
 constexpr int kStartupYes = 301;
 constexpr int kStartupNo = 302;
 
-LRESULT CALLBACK startup_prompt_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+LRESULT CALLBACK top_card_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+    const bool passive = window == launcher_notice_window;
+
     switch (message) {
+    case WM_NCHITTEST:
+        if (passive) return HTTRANSPARENT;
+        break;
+    case WM_TIMER:
+        if (passive) { DestroyWindow(window); return 0; }
+        break;
     case WM_ERASEBKGND:
         return 1;
     case WM_PAINT: {
@@ -3804,12 +3816,16 @@ LRESULT CALLBACK startup_prompt_proc(HWND window, UINT message, WPARAM wparam, L
         FrameRect(dc, &bounds, border);
         DeleteObject(border);
         bounds.left += MulDiv(14, GetDpiForWindow(window), 96);
-        bounds.top += MulDiv(6, GetDpiForWindow(window), 96);
-        bounds.bottom = bounds.top + MulDiv(20, GetDpiForWindow(window), 96);
+        bounds.right -= MulDiv(14, GetDpiForWindow(window), 96);
+        if (!passive) {
+            bounds.top += MulDiv(6, GetDpiForWindow(window), 96);
+            bounds.bottom = bounds.top + MulDiv(20, GetDpiForWindow(window), 96);
+        }
         SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, RGB(210, 238, 219));
-        DrawTextW(dc, L"Start Kalwer when you sign in?", -1, &bounds, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        const wchar_t* text = passive ? launcher_notice_text.c_str() : L"Start Kalwer when you sign in?";
+        DrawTextW(dc, text, -1, &bounds, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         EndPaint(window, &paint);
         return 0;
     }
@@ -3845,21 +3861,21 @@ LRESULT CALLBACK startup_prompt_proc(HWND window, UINT message, WPARAM wparam, L
         }
         break;
     case WM_DESTROY:
-        startup_prompt_window = nullptr;
+        if (passive) launcher_notice_window = nullptr;
+        else if (window == startup_prompt_window) startup_prompt_window = nullptr;
         return 0;
     }
     return DefWindowProcW(window, message, wparam, lparam);
 }
 
-void show_startup_prompt() {
-    if (startup_answered || startup_prompt_window || autostart_enabled() || !elevated_command.empty()) return;
-    constexpr wchar_t name[] = L"Kalwer.SignInPrompt";
+HWND create_top_card(const wchar_t* title, int width, int height, DWORD flags) {
+    constexpr wchar_t name[] = L"Kalwer.TopCard";
     WNDCLASSW type{};
-    type.lpfnWndProc = startup_prompt_proc;
+    type.lpfnWndProc = top_card_proc;
     type.hInstance = state.instance;
     type.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     type.lpszClassName = name;
-    if (!RegisterClassW(&type) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return;
+    if (!RegisterClassW(&type) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return nullptr;
 
     RECT launcher{};
     GetWindowRect(state.window, &launcher);
@@ -3867,11 +3883,28 @@ void show_startup_prompt() {
     GetMonitorInfoW(MonitorFromWindow(state.window, MONITOR_DEFAULTTONEAREST), &monitor);
     const int dpi = GetDpiForWindow(state.window);
     const auto px = [dpi](int value) { return MulDiv(value, dpi, 96); };
-    const int y = std::max(int(monitor.rcWork.top), int(launcher.top) + px(kSearchY - 70));
-    startup_prompt_window = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_CONTROLPARENT,
-        name, L"Kalwer startup", WS_POPUP, launcher.left + px(kSearchX), y, px(330), px(66),
+    const int y = std::max(int(monitor.rcWork.top), int(launcher.top) + px(kSearchY - height - 4));
+    return CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | flags, name, title,
+        WS_POPUP, launcher.left + px(kSearchX), y, px(width), px(height),
         state.window, nullptr, state.instance, nullptr);
+}
+
+void show_launcher_notice(const char* text) {
+    if (launcher_notice_window) DestroyWindow(launcher_notice_window);
+    launcher_notice_text = wide(text);
+    launcher_notice_window = create_top_card(L"Kalwer notification", 460, 42,
+                                             WS_EX_NOACTIVATE | WS_EX_TRANSPARENT);
+    if (!launcher_notice_window) return;
+    ShowWindow(launcher_notice_window, SW_SHOWNOACTIVATE);
+    SetTimer(launcher_notice_window, 1, 5500, nullptr);
+}
+
+void show_startup_prompt() {
+    if (startup_answered || startup_prompt_window || autostart_enabled() || !elevated_command.empty()) return;
+    startup_prompt_window = create_top_card(L"Kalwer startup", 330, 66, WS_EX_CONTROLPARENT);
     if (!startup_prompt_window) return;
+    const int dpi = GetDpiForWindow(startup_prompt_window);
+    const auto px = [dpi](int value) { return MulDiv(value, dpi, 96); };
     HWND no_button = nullptr;
     for (int id : {kStartupYes, kStartupNo}) {
         const bool yes = id == kStartupYes;
@@ -3941,6 +3974,7 @@ void hide_launcher() {
     state.pending_activate=false;
     if (!state.visible || state.popup_open || state.closing) return;
     if (startup_prompt_window) DestroyWindow(startup_prompt_window);
+    if (launcher_notice_window) DestroyWindow(launcher_notice_window);
     state.restored_query = window_text(state.edit);
     state.restored_selection = state.selection;
     state.restored_scroll = state.scroll_offset;
@@ -4310,10 +4344,10 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
             if (auto reply = download_worker.poll(); reply && state.visible && !state.closing &&
                 !state.popup_open && reply->value.endpoint == download_server) {
                 const auto& result = reply->value;
-                if (!result.available) open_popup({"VIDEO DOWNLOAD", kalwer::video_download::unavailable});
+                if (!result.available) show_launcher_notice(kalwer::video_download::unavailable);
                 else if (reinterpret_cast<INT_PTR>(ShellExecuteW(state.window, L"open",
                          result.page.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) > 32) hide_launcher();
-                else open_popup({"VIDEO DOWNLOAD", "Could not open the video downloader in your browser."});
+                else show_launcher_notice("Could not open a browser for video downloads.");
             }
             if (state.icons_deferred) {
                 const auto idle = std::chrono::duration_cast<std::chrono::milliseconds>(

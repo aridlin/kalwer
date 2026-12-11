@@ -44,7 +44,7 @@ async function lookup() {
             status.textContent = error instanceof SyntaxError
                 ? "Could not check the link. Reload the page and try again."
                 : error instanceof TypeError
-                    ? "The download server is on from 08:00 to 22:30 Warsaw time."
+                    ? "Download server is on 08:00–22:30 Warsaw time."
                     : error.message;
         }
     } finally {

@@ -1707,6 +1707,34 @@ void show() {
 }
 }
 
+namespace launcher_notice {
+notice::Card card;
+guint hide_source = 0;
+
+void close() {
+    if (hide_source) g_source_remove(std::exchange(hide_source, 0));
+    card.close();
+}
+
+void show(const char* text) {
+    auto* monitor = kalwer::popup_monitor(GTK_WINDOW(state.window));
+    if (!monitor) return;
+    close();
+    GdkRectangle area{};
+    gdk_monitor_get_workarea(monitor, &area);
+    card.layout = notice::Layout::wide;
+    card.title = text;
+    card.progress = 0;
+    notice::open_top_card(card, monitor, area, nullptr, notice::Content::passive);
+    card.slide(true);
+    hide_source = g_timeout_add(5500, +[](gpointer) -> gboolean {
+        hide_source = 0;
+        card.slide(false);
+        return G_SOURCE_REMOVE;
+    }, nullptr);
+}
+}
+
 
 GSocketService* sudo_prompt_service = nullptr;
 
@@ -1722,6 +1750,7 @@ void finish_hide_kalwer() {
 void hide_kalwer() {
     if (state.closing) return;
     startup_prompt::card.close();
+    launcher_notice::close();
     stop_query();
     if (state.query_delay_source) {
         g_source_remove(state.query_delay_source);
@@ -2666,10 +2695,10 @@ void open_video_download(bool configure) {
         if (auto endpoint = kalwer::video_download::endpoint(argument)) {
             state.download_server = std::move(*endpoint);
             save_settings();
-            open_popup({"VIDEO DOWNLOAD", "Download server saved."});
+            launcher_notice::show("Download server saved.");
             return;
         }
-        open_popup({"VIDEO DOWNLOAD", kalwer::video_download::setup});
+        launcher_notice::show(kalwer::video_download::setup);
         return;
     }
     if (state.download_checking) return;
@@ -2683,12 +2712,12 @@ void open_video_download(bool configure) {
         if (!state.window || !gtk_widget_get_visible(state.window) || state.closing ||
             state.output_window || check.first != state.download_server + "health") return;
         if (!available) {
-            open_popup({"VIDEO DOWNLOAD", kalwer::video_download::unavailable});
+            launcher_notice::show(kalwer::video_download::unavailable);
             return;
         }
         GError* error = nullptr;
         if (g_app_info_launch_default_for_uri(check.second.c_str(), nullptr, &error)) hide_kalwer();
-        else open_popup({"VIDEO DOWNLOAD", "Could not open the video downloader in your browser."});
+        else launcher_notice::show("Could not open a browser for video downloads.");
         g_clear_error(&error);
     }, nullptr);
     g_task_set_task_data(task, new Check{state.download_server + "health",
@@ -4339,6 +4368,7 @@ void activate(GtkApplication* app, gpointer) {
 
 void cleanup() {
     startup_prompt::card.close();
+    launcher_notice::close();
     if (state.blur_source) g_source_remove(state.blur_source);
     sudo_prompt::cleanup();
     availability::stop();
