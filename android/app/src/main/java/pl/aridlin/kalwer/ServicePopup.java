@@ -270,6 +270,7 @@ final class ServicePopup extends Dialog {
   }
   @Override
   public void show() {
+    boolean entering = !isShowing();
     super.show();
     getWindow().setGravity(Gravity.TOP | Gravity.END);
     getWindow().setLayout(
@@ -281,6 +282,7 @@ final class ServicePopup extends Dialog {
                      dp(48)));
     root.setFocusableInTouchMode(true);
     root.requestFocus();
+    if (entering) LauncherMotion.enter(getWindow().getDecorView(), 14, 8, .988f, 0, 220);
   }
   void start() {
     show();

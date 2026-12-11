@@ -93,9 +93,9 @@ constexpr int kQueryLimit = 512;
 constexpr int kOutputWidth = 320;
 constexpr int kOutputHeight = 378;
 #ifdef KALWER_LOCAL_BUILD
-constexpr const char* kKalwerVersion = "0.13.10+local.1";
+constexpr const char* kKalwerVersion = "0.13.11+local.1";
 #else
-constexpr const char* kKalwerVersion = "0.13.10";
+constexpr const char* kKalwerVersion = "0.13.11";
 #endif
 constexpr const char* kLatestReleaseUrl =
     "https://github.com/aridlin/kalwer/releases/latest";
@@ -204,6 +204,7 @@ struct State {
     std::vector<CommandJob> jobs;
     gint64 hidden_us = 0;
     bool hide_on_blur = false, notice_wide = false;
+    std::string download_server;
     guint blur_source = 0;
     double notice_outline = kBarOutline;
     std::string notice_icon = "timer";
@@ -598,6 +599,10 @@ void load_settings() {
                                    nullptr);
     GKeyFile* file = g_key_file_new();
     if (g_key_file_load_from_file(file, path, G_KEY_FILE_NONE, nullptr)) {
+        if (auto* server = g_key_file_get_string(file, "downloads", "server", nullptr)) {
+            state.download_server = kalwer::video_download::endpoint(server).value_or("");
+            g_free(server);
+        }
         state.hide_on_blur=g_key_file_get_boolean(file,"launcher","hide_on_focus_loss",nullptr);
         state.notice_wide=g_key_file_get_boolean(file,"notification","wide",nullptr);
         GError* outline_error=nullptr;
@@ -629,6 +634,8 @@ void save_settings() {
     }
     gchar* path = g_build_filename(directory, "settings-v1.ini", nullptr);
     GKeyFile* file = g_key_file_new();
+    if (!state.download_server.empty())
+        g_key_file_set_string(file, "downloads", "server", state.download_server.c_str());
     g_key_file_set_boolean(file,"launcher","hide_on_focus_loss",state.hide_on_blur);
     g_key_file_set_boolean(file,"notification","wide",state.notice_wide);
     g_key_file_set_double(file,"notification","outline",state.notice_outline);
@@ -738,7 +745,7 @@ enum class CommandGlyph { help, folder, settings, globe, game, timer, terminal, 
 
 CommandGlyph slash_glyph(std::string_view name) {
     if (name=="/delaypress" || name=="/jobs") return CommandGlyph::timer;
-    if (name=="/file" || name=="/files" || name=="/binup" || name=="/apps" ||
+    if (name=="/file" || name=="/files" || name=="/binup" || name==kalwer::video_download::command || name=="/apps" ||
         name.find("index")!=name.npos || name.ends_with("-import")) return CommandGlyph::folder;
     if (name.starts_with("/config") || name=="/settings" || name=="/updates" || name=="/categories")
         return CommandGlyph::settings;
@@ -2561,6 +2568,31 @@ void start_command_popup(const std::string& command, const std::string& existing
     open_popup({command, {}}, session);
 }
 
+void open_video_download(bool configure) {
+    const auto input = std::string(gtk_entry_get_text(GTK_ENTRY(state.entry)));
+    const auto argument = kalwer::video_download::argument(input);
+    if (configure) {
+        if (auto endpoint = kalwer::video_download::endpoint(argument)) {
+            state.download_server = std::move(*endpoint);
+            save_settings();
+            open_popup({"VIDEO DOWNLOAD", "Download server saved."});
+            return;
+        }
+        open_popup({"VIDEO DOWNLOAD", kalwer::video_download::setup});
+        return;
+    }
+    if (state.download_server.empty()) {
+        open_popup({"VIDEO DOWNLOAD", kalwer::video_download::setup});
+        return;
+    }
+
+    const auto url = kalwer::video_download::page_url(state.download_server, argument);
+    GError* error = nullptr;
+    if (g_app_info_launch_default_for_uri(url.c_str(), nullptr, &error)) hide_kalwer();
+    else open_popup({"VIDEO DOWNLOAD", "Could not open the video downloader in your browser."});
+    g_clear_error(&error);
+}
+
 void dismiss_popup() {
     if (availability::choices) availability::close_picker();
     else if (sudo_prompt::password) sudo_prompt::close(false);
@@ -3227,6 +3259,9 @@ void activate_selection(bool elevated = false) {
         }
         else if (name == "/delaypress") {
             notice::start(gtk_entry_get_text(GTK_ENTRY(state.entry)));
+        }
+        else if (name == kalwer::video_download::command || name == kalwer::video_download::server_command) {
+            open_video_download(name == kalwer::video_download::server_command);
         }
         else if (name == "/file" || name=="/memes" || name=="/binup") {
             auto input=std::string(gtk_entry_get_text(GTK_ENTRY(state.entry)));

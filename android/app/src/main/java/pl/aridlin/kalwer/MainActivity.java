@@ -149,6 +149,72 @@ public final class MainActivity extends Activity {
         servicePopup=new ServicePopup(this,prefs,memes,popupSnapshot,()->{servicePopup=null;root.setVisibility(View.VISIBLE);showKeyboard();});
         servicePopup.start();
     }
+    private static final String DOWNLOAD = "/ytdownload";
+    private static final String DOWNLOAD_SERVER = "/ytdownload-server";
+
+    private void configureDownload(String supplied, String link) {
+        if (supplied != null && !supplied.trim().isEmpty()) {
+            String address = downloadEndpoint(supplied);
+            if (address == null) {
+                Toast.makeText(this, "Enter the HTTPS address of the download server", Toast.LENGTH_LONG).show();
+                return;
+            }
+            prefs.edit().putString("download_server", address).apply();
+            Toast.makeText(this, "Download server saved", Toast.LENGTH_SHORT).show();
+            if (link != null) downloadVideo(link);
+            return;
+        }
+
+        EditText address = new EditText(this);
+        address.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_URI);
+        address.setSingleLine(true);
+        address.setHint("https://");
+        address.setText(prefs.getString("download_server", ""));
+        FrameLayout field = new FrameLayout(this);
+        field.setPadding(dp(24), dp(6), dp(24), 0);
+        field.addView(address);
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Download server")
+                .setView(field).setPositiveButton("Save", null).setNegativeButton("Cancel", null).create();
+        dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String endpoint = downloadEndpoint(address.getText().toString());
+            if (endpoint == null) {
+                address.setError("Enter the HTTPS address of the download server");
+                return;
+            }
+            prefs.edit().putString("download_server", endpoint).apply();
+            dialog.dismiss();
+            if (link != null) downloadVideo(link);
+        }));
+        dialog.show();
+    }
+
+    private static String downloadEndpoint(String raw) {
+        String value = raw.trim();
+        if (value.length() > 512 || !value.matches("[A-Za-z0-9._~:/-]+")) return null;
+        try {
+            java.net.URI address = new java.net.URI(value);
+            String host = address.getHost();
+            if (host == null || address.getPort() == 0 || address.getPort() > 65535) return null;
+            boolean https = "https".equals(address.getScheme());
+            boolean loopback = "http".equals(address.getScheme())
+                    && ("localhost".equals(host) || "127.0.0.1".equals(host));
+            return https || loopback ? value.replaceFirst("/+$", "") + "/" : null;
+        } catch (java.net.URISyntaxException invalid) {
+            return null;
+        }
+    }
+
+    private void downloadVideo(String link) {
+        String server = downloadEndpoint(prefs.getString("download_server", ""));
+        if (server == null) {
+            configureDownload(null, link);
+            return;
+        }
+        Uri.Builder page = Uri.parse(server).buildUpon();
+        if (!link.isEmpty()) page.encodedFragment("url=" + Uri.encode(link));
+        launch(new Intent(Intent.ACTION_VIEW, page.build()));
+    }
+
     private boolean handleShare(Intent intent){
         if(intent==null || !(Intent.ACTION_SEND.equals(intent.getAction())||Intent.ACTION_SEND_MULTIPLE.equals(intent.getAction())))return false;
         Intent shared=new Intent(intent);intent.setAction(Intent.ACTION_MAIN);
@@ -228,12 +294,13 @@ public final class MainActivity extends Activity {
     }
 
     private void buildUi() {
+        boolean reveal = root == null;
         root = new FieldBackground(this);
         root.setOpacity(prefs.getInt("opacity", 72));
         setContentView(root);
         LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
-        content.setPadding(dp(16), dp(10), dp(16), dp(10));
+        content.setPadding(dp(18), dp(12), dp(18), dp(8));
         FrameLayout.LayoutParams body = new FrameLayout.LayoutParams(
                 Math.min(getResources().getDisplayMetrics().widthPixels, dp(640)), -1, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
         root.addView(content, body);
@@ -259,8 +326,16 @@ public final class MainActivity extends Activity {
         header.setGravity(Gravity.CENTER_VERTICAL);
         boolean signal = Appearance.theme == Appearance.SIGNAL_GEOMETRY;
         float density = getResources().getDisplayMetrics().density;
-        TextView brand = text("KALWER", signal ? 17 : 12, signal ? SignalDrawable.INK : GREEN);
+        TextView brand = text("KALWER", signal ? 17 : 14, signal ? SignalDrawable.INK : GREEN);
+        if (!signal) brand.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         brand.setLetterSpacing(signal ? -.03f : .16f);
+        if (!signal) {
+            GradientDrawable headerShade = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                    new int[]{Appearance.tint(0x9b0a1c12), Color.TRANSPARENT});
+            headerShade.setCornerRadius(dp(18));
+            header.setBackground(headerShade);
+            brand.setPadding(dp(9), 0, 0, 0);
+        }
         if (signal) {
             brand.setTypeface(Typeface.create("sans-serif-black", Typeface.BOLD));
             brand.setBackground(new SignalDrawable(SignalDrawable.Surface.MASTHEAD, density));
@@ -275,6 +350,26 @@ public final class MainActivity extends Activity {
         search.setGravity(Gravity.CENTER_VERTICAL);
         search.setBackground(signal ? new SignalDrawable(SignalDrawable.Surface.SEARCH, density)
                 : panel(0xd9001b0f, GREEN).anchor(search));
+        if (!signal) {
+            View magnifier = new View(this) {
+                private final android.graphics.Paint paint =
+                        new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+
+                @Override protected void onDraw(android.graphics.Canvas canvas) {
+                    super.onDraw(canvas);
+                    paint.setColor(GREEN);
+                    paint.setStyle(android.graphics.Paint.Style.STROKE);
+                    paint.setStrokeWidth(dp(1.6f));
+                    paint.setStrokeCap(android.graphics.Paint.Cap.ROUND);
+                    float x = getWidth() * .56f;
+                    float y = getHeight() * .5f - dp(2);
+                    canvas.drawCircle(x, y, dp(6), paint);
+                    canvas.drawLine(x + dp(4), y + dp(4), x + dp(9), y + dp(9), paint);
+                }
+            };
+            magnifier.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            search.addView(magnifier, new LinearLayout.LayoutParams(dp(42), -1));
+        }
         query = new EditText(this);
         query.setId(R.id.search_query);
         query.setSingleLine(true);
@@ -283,10 +378,10 @@ public final class MainActivity extends Activity {
         if (signal) query.setHighlightColor(SignalDrawable.RED_FILL);
         query.setTextSize(18);
         query.setTypeface(Typeface.MONOSPACE);
-        query.setHint("SEARCH THE VAULT");
+        query.setHint("Search apps or commands");
         query.setContentDescription("Search apps, calculate, or search Google");
         query.setBackgroundColor(Color.TRANSPARENT);
-        query.setPadding(dp(signal ? 50 : 14), dp(12), dp(4), dp(12));
+        query.setPadding(dp(signal ? 50 : 2), dp(12), dp(4), dp(12));
         query.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         if (signal && Build.VERSION.SDK_INT >= 29 && query.getTextCursorDrawable() != null) {
             Drawable cursor = query.getTextCursorDrawable().mutate();
@@ -297,22 +392,28 @@ public final class MainActivity extends Activity {
         query.setImeOptions(EditorInfo.IME_ACTION_GO | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
         search.addView(query, new LinearLayout.LayoutParams(0, -2, 1));
         search.addView(button("×", "Clear search", () -> query.setText("")), new LinearLayout.LayoutParams(dp(48), dp(56)));
-        content.addView(search, new LinearLayout.LayoutParams(-1, -2));
+        LinearLayout.LayoutParams searchLayout = new LinearLayout.LayoutParams(-1, dp(58));
+        searchLayout.topMargin = dp(4);
+        content.addView(search, searchLayout);
 
         LinearLayout modes = new LinearLayout(this);
         modes.addView(button("> ACTIONS", "Phone quick actions", () -> setQuery("> ")), new LinearLayout.LayoutParams(0, dp(48), 1));
         modes.addView(button("? GOOGLE", "Google search mode", () -> setQuery("? " + SearchLogic.googleQuery(query.getText().toString()))), new LinearLayout.LayoutParams(0, dp(48), 1));
         modes.addView(button("↵ GO", "Open selected result", this::submit), new LinearLayout.LayoutParams(dp(72), dp(48)));
-        content.addView(modes);
+        LinearLayout.LayoutParams modeLayout = new LinearLayout.LayoutParams(-1, -2);
+        modeLayout.topMargin = dp(3);
+        content.addView(modes, modeLayout);
         status = text("Loading installed apps…", 12, MUTED);
-        status.setPadding(dp(4), 0, 0, dp(8));
+        status.setPadding(dp(4), dp(3), 0, dp(9));
         content.addView(status);
         list = new ListView(this);
         list.setId(R.id.search_results);
         list.setDivider(new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT));
         list.setDividerHeight(dp(signal ? 2 : 6));
         list.setCacheColorHint(Color.TRANSPARENT);
-        list.setSelector(new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT));
+        list.setSelector(new RippleDrawable(ColorStateList.valueOf(0x2679d394), null,
+                panel(Color.WHITE, Color.TRANSPARENT)));
+        list.setDrawSelectorOnTop(true);
         list.setClipToPadding(false);
         list.setPadding(0, dp(2), 0, dp(12));
         adapter = new ResultAdapter();
@@ -353,6 +454,13 @@ public final class MainActivity extends Activity {
             }
             return false;
         });
+        if (reveal) {
+            LauncherMotion.enter(header, 0, -6, 1, 0, 170);
+            LauncherMotion.enter(search, 0, 7, .987f, 10, 220);
+            LauncherMotion.enter(modes, 0, 7, 1, 30, 200);
+            LauncherMotion.enter(status, 0, 6, 1, 45, 205);
+            LauncherMotion.enter(list, 0, 12, 1, 58, 240);
+        }
         immersive();
     }
 
@@ -389,6 +497,17 @@ public final class MainActivity extends Activity {
         } else if (q.equals("/settings") || q.equals("/config")) {
             results.add(new Result("Kalwer settings", "Transparency, query memory & controls", "⚙", this::settings, null));
         } else if(q.startsWith("/")) {
+            String command = q.toLowerCase(java.util.Locale.ROOT);
+            if (DOWNLOAD.startsWith(command) || command.startsWith(DOWNLOAD + " ")) {
+                String link = q.substring(Math.min(q.length(), DOWNLOAD.length())).trim();
+                results.add(new Result("Video download", "Download MP4 or MP3", "↓",
+                        () -> downloadVideo(link), null));
+            }
+            if (DOWNLOAD_SERVER.startsWith(command) || command.startsWith(DOWNLOAD_SERVER + " ")) {
+                String address = q.substring(Math.min(q.length(), DOWNLOAD_SERVER.length())).trim();
+                results.add(new Result("Download server", "Set the video download server", "⚙",
+                        () -> configureDownload(address, null), null));
+            }
             if("/memes".startsWith(q))results.add(new Result("Memes","Browse and upload","▧",()->openService(true),null));
             if("/binup".startsWith(q))results.add(new Result("Binup","Files and text","↑",()->openService(false),null));
             if("/file".startsWith(q) || q.startsWith("/file "))results.add(new Result("Files","Browse, preview, copy and share","▤",()->openFiles(true),null));
@@ -428,10 +547,14 @@ public final class MainActivity extends Activity {
         String hint;
         if (q.startsWith(">")) hint = "PHONE ACTIONS · Enter to open";
         else if (q.startsWith("?")) hint = "GOOGLE · type a query, then Enter";
+        else if (q.startsWith("/")) hint = "";
         else if (!catalogReady) hint = "Loading installed apps…";
         else if (results.size() == 1 && results.get(0).symbol.equals("?")) hint = "No local matches · Enter searches Google";
-        else hint = results.size() + " RESULTS · hold an app to pin";
+        else if (results.stream().anyMatch(result -> result.app != null))
+            hint = results.size() + " results · Hold an app to pin";
+        else hint = "";
         status.setText(hint);
+        status.setVisibility(hint.isEmpty() ? View.GONE : View.VISIBLE);
         adapter.notifyDataSetChanged();
     }
 
@@ -688,6 +811,8 @@ public final class MainActivity extends Activity {
             Row holder;
             if (convertView == null) holder = new Row();
             else holder = (Row) convertView.getTag();
+            boolean sameResult = holder.bound == result;
+            holder.bound = result;
             holder.position = position;
             holder.title.setText(result.title);
             holder.detail.setText(result.detail);
@@ -705,8 +830,18 @@ public final class MainActivity extends Activity {
                 holder.symbol.setText(result.symbol);
             }
             boolean active = position == selected;
-            if (holder.active == null || holder.active != active) {
-                holder.row.setBackground(active ? holder.selectedBackground : holder.normalBackground);
+            if (!sameResult || holder.active == null || holder.active != active) {
+                if (sameResult && android.animation.ValueAnimator.areAnimatorsEnabled()) {
+                    Drawable from = active ? holder.normalBackground : holder.selectedBackground;
+                    Drawable to = active ? holder.selectedBackground : holder.normalBackground;
+                    android.graphics.drawable.TransitionDrawable transition =
+                            new android.graphics.drawable.TransitionDrawable(new Drawable[]{from, to});
+                    transition.setCrossFadeEnabled(true);
+                    holder.row.setBackground(transition);
+                    transition.startTransition(140);
+                } else {
+                    holder.row.setBackground(active ? holder.selectedBackground : holder.normalBackground);
+                }
                 holder.active = active;
             }
             return holder.row;
@@ -720,34 +855,37 @@ public final class MainActivity extends Activity {
         final TextView star;
         final Drawable selectedBackground, normalBackground;
         Boolean active;
+        Result bound;
         int position;
         Row() {
             boolean signal = Appearance.theme == Appearance.SIGNAL_GEOMETRY;
             float density = getResources().getDisplayMetrics().density;
             selectedBackground = signal ? new SignalDrawable(SignalDrawable.Surface.SELECTED_ROW, density)
-                    : panel(0xe008321e, GREEN).anchor(row);
+                    : panel(0xee123e28, 0xbb79d394).anchor(row);
             normalBackground = signal ? new SignalDrawable(SignalDrawable.Surface.ROW, density)
-                    : panel(0xb8001b0f, 0x554ead78).anchor(row);
+                    : panel(0xac0d2016, 0x284ead78).anchor(row);
             row.setTag(this);
             row.setGravity(Gravity.CENTER_VERTICAL);
-            row.setPadding(dp(12), dp(10), dp(4), dp(10));
-            row.setMinimumHeight(dp(76));
+            row.setPadding(dp(12), dp(8), dp(4), dp(8));
+            row.setMinimumHeight(dp(70));
             FrameLayout leading = new FrameLayout(MainActivity.this);
             icon.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            icon.setScaleType(ImageView.ScaleType.FIT_CENTER);
             leading.addView(icon, new FrameLayout.LayoutParams(-1, -1));
             symbol.setGravity(Gravity.CENTER);
             leading.addView(symbol, new FrameLayout.LayoutParams(-1, -1));
-            row.addView(leading, new LinearLayout.LayoutParams(dp(36), dp(36)));
+            row.addView(leading, new LinearLayout.LayoutParams(dp(40), dp(40)));
             LinearLayout labels = new LinearLayout(MainActivity.this);
             labels.setOrientation(LinearLayout.VERTICAL);
             labels.setPadding(dp(12), 0, dp(4), 0);
-            title.setTypeface(signal ? Typeface.SANS_SERIF : Typeface.MONOSPACE, Typeface.BOLD);
+            title.setTypeface(Typeface.create(signal ? "sans-serif" : "sans-serif-medium",
+                    signal ? Typeface.BOLD : Typeface.NORMAL));
             title.setMaxLines(2);
             title.setEllipsize(android.text.TextUtils.TruncateAt.END);
             labels.addView(title);
-            detail.setMaxLines(2);
+            detail.setMaxLines(1);
             detail.setEllipsize(android.text.TextUtils.TruncateAt.END);
-            detail.setPadding(0, dp(4), 0, 0);
+            detail.setPadding(0, dp(3), 0, 0);
             labels.addView(detail);
             row.addView(labels, new LinearLayout.LayoutParams(0, -2, 1));
             star = button("☆", "Pin app", () -> toggleFavourite(position));

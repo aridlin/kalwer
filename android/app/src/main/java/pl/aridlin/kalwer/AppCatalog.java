@@ -173,7 +173,7 @@ final class AppCatalog {
         List<WeakReference<ImageView>> targets = iconWaiters.get(app.id);
         if (targets != null) { targets.add(new WeakReference<>(view)); return; }
         targets = new ArrayList<>(); targets.add(new WeakReference<>(view)); iconWaiters.put(app.id, targets);
-        int size = Math.round(36 * context.getResources().getDisplayMetrics().density);
+        int size = Math.round(48 * context.getResources().getDisplayMetrics().density);
         int version = generation;
         iconIo.execute(() -> {
             Bitmap loaded = null;

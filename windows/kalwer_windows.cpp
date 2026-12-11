@@ -90,7 +90,7 @@ constexpr UINT kCommandChangedMessage = WM_APP + 42;
 constexpr UINT kCloseAdminPopupMessage = WM_APP + 45;
 constexpr wchar_t kAdminWindowTitle[] = L"Kalwer Administrator PTY";
 constexpr float kCloseDurationMs = 280.0f;
-constexpr wchar_t kKalwerVersion[] = L"0.13.10";
+constexpr wchar_t kKalwerVersion[] = L"0.13.11";
 constexpr wchar_t kLatestReleaseUrl[] =
     L"https://github.com/aridlin/kalwer/releases/latest";
 
@@ -139,6 +139,8 @@ std::wstring wide(const std::string& value) {
                         result.data(), size);
     return result;
 }
+
+std::string download_server;
 
 std::filesystem::path local_data_directory() {
     PWSTR raw = nullptr;
@@ -910,7 +912,9 @@ void load_settings() {
         if (separator == std::string::npos) continue;
         const std::string key = line.substr(0, separator);
         const std::string value = line.substr(separator + 1);
-        if (key == "prompt_retention_ms") {
+        if (key == "download_server") {
+            download_server = kalwer::video_download::endpoint(value).value_or("");
+        } else if (key == "prompt_retention_ms") {
             state.prompt_retention_ms = bounded_unsigned(value, 3000, 0, 30000);
         } else if (key == "popup_line_ms") {
             state.popup_line_ms = bounded_unsigned(value, 220, 50, 2000);
@@ -931,7 +935,8 @@ void save_settings() {
     output << "prompt_retention_ms=" << state.prompt_retention_ms << '\n'
            << "popup_line_ms=" << state.popup_line_ms << '\n'
            << "popup_expand_ms=" << state.popup_expand_ms << '\n'
-           << "output_close_ms=" << state.output_close_ms << '\n';
+           << "output_close_ms=" << state.output_close_ms << '\n'
+           << "download_server=" << download_server << '\n';
 }
 
 bool autostart_enabled() {
@@ -2034,6 +2039,31 @@ void open_notes_command(const std::wstring &input) {
     p->notes_fetch(command);
 }
 
+void open_video_download(bool configure) {
+    const auto input = utf8(window_text(state.edit));
+    const auto argument = kalwer::video_download::argument(input);
+    if (configure) {
+        if (auto endpoint = kalwer::video_download::endpoint(argument)) {
+            download_server = std::move(*endpoint);
+            save_settings();
+            open_popup({"VIDEO DOWNLOAD", "Download server saved."});
+            return;
+        }
+        open_popup({"VIDEO DOWNLOAD", kalwer::video_download::setup});
+        return;
+    }
+    if (download_server.empty()) {
+        open_popup({"VIDEO DOWNLOAD", kalwer::video_download::setup});
+        return;
+    }
+
+    const auto url = wide(kalwer::video_download::page_url(download_server, argument));
+    if (reinterpret_cast<INT_PTR>(ShellExecuteW(state.window, L"open", url.c_str(),
+                                               nullptr, nullptr, SW_SHOWNORMAL)) > 32)
+        hide_launcher();
+    else open_popup({"VIDEO DOWNLOAD", "Could not open the video downloader in your browser."});
+}
+
 void activate_selection(bool elevated = false) {
     if(state.search_pending) { state.pending_activate=true; state.pending_elevated=elevated; return; }
     if (state.results.empty()) return;
@@ -2043,7 +2073,9 @@ void activate_selection(bool elevated = false) {
     if(result.link==L"::notes"){open_notes_command(result.payload);return;}
     if (result.link == L"::slash") {
         const auto name = utf8(result.payload);
-        if(name=="/file"||name=="/memes"||name=="/binup"){
+        if (name == kalwer::video_download::command || name == kalwer::video_download::server_command) {
+            open_video_download(name == kalwer::video_download::server_command);
+        } else if(name=="/file"||name=="/memes"||name=="/binup"){
             auto input=window_text(state.edit);auto path=name=="/file"?trim_copy(input.substr(std::min<size_t>(5,input.size()))):L"";
             if(path.size()>1&&path.front()==L'"'&&path.back()==L'"')path=path.substr(1,path.size()-2);
             open_file_popup(name=="/file"?"":name.substr(1),path);
@@ -2538,6 +2570,94 @@ void draw_text(const std::wstring& text, IDWriteTextFormat* format,
 }
 
 struct IconPixels { std::wstring key; UINT width=0,height=0; std::vector<BYTE> pixels; };
+
+void trim_icon_padding(IconPixels& icon) {
+    if (icon.pixels.empty()) return;
+    UINT left = icon.width, top = icon.height, right = 0, bottom = 0;
+    for (UINT y = 0; y < icon.height; ++y) {
+        for (UINT x = 0; x < icon.width; ++x) {
+            if (icon.pixels[(y * icon.width + x) * 4 + 3] < 16) continue;
+            left = std::min(left, x);
+            top = std::min(top, y);
+            right = std::max(right, x + 1);
+            bottom = std::max(bottom, y + 1);
+        }
+    }
+    if (left >= right || top >= bottom) return;
+    const UINT width = right - left, height = bottom - top;
+    if (width == icon.width && height == icon.height) return;
+    std::vector<BYTE> cropped(width * height * 4);
+    for (UINT y = 0; y < height; ++y)
+        std::memcpy(cropped.data() + y * width * 4,
+                    icon.pixels.data() + ((top + y) * icon.width + left) * 4, width * 4);
+    icon.width = width;
+    icon.height = height;
+    icon.pixels = std::move(cropped);
+}
+
+void soften_opaque_icon_tile(IconPixels& icon) {
+    if (icon.width != icon.height || icon.width < 16 || icon.pixels.empty()) return;
+    const UINT size = icon.width;
+    const auto at = [&](UINT x, UINT y) { return &icon.pixels[(y * size + x) * 4]; };
+    const BYTE* corner = at(0, 0);
+    const auto same_matte = [&](const BYTE* pixel) {
+        return pixel[3] >= 248 && std::abs(int(pixel[0]) - corner[0]) <= 18 &&
+            std::abs(int(pixel[1]) - corner[1]) <= 18 && std::abs(int(pixel[2]) - corner[2]) <= 18;
+    };
+    if (!same_matte(corner) || !same_matte(at(size - 1, 0)) ||
+        !same_matte(at(0, size - 1)) || !same_matte(at(size - 1, size - 1))) return;
+    unsigned filled = 0;
+    for (UINT edge = 0; edge < size; ++edge) {
+        filled += same_matte(at(edge, 0)) + same_matte(at(edge, size - 1))
+            + same_matte(at(0, edge)) + same_matte(at(size - 1, edge));
+    }
+    if (filled < size * 3) return;
+
+    const float radius = size * .23f;
+    const float center = size * .5f;
+    for (UINT y = 0; y < size; ++y) {
+        for (UINT x = 0; x < size; ++x) {
+            const float dx = std::max(0.f, std::abs(x + .5f - center) - (center - radius));
+            const float dy = std::max(0.f, std::abs(y + .5f - center) - (center - radius));
+            const float coverage = std::clamp(radius + .5f - std::hypot(dx, dy), 0.f, 1.f);
+            if (coverage == 1.f) continue;
+            for (int channel = 0; channel < 4; ++channel)
+                at(x, y)[channel] = static_cast<BYTE>(std::lround(at(x, y)[channel] * coverage));
+        }
+    }
+}
+
+void copy_icon_pixels(IWICImagingFactory* factory, IWICBitmap* bitmap, IconPixels& result) {
+    if (!bitmap) return;
+    ComPtr<IWICFormatConverter> converted;
+    factory->CreateFormatConverter(converted.GetAddressOf());
+    if (!converted || FAILED(converted->Initialize(bitmap, GUID_WICPixelFormat32bppPBGRA,
+            WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom)) ||
+        FAILED(converted->GetSize(&result.width, &result.height)) ||
+        result.width > 256 || result.height > 256) return;
+
+    result.pixels.resize(result.width * result.height * 4);
+    if (FAILED(converted->CopyPixels(nullptr, result.width * 4,
+            static_cast<UINT>(result.pixels.size()), result.pixels.data()))) {
+        result.pixels.clear();
+        return;
+    }
+    for (size_t alpha = 3; alpha < result.pixels.size(); alpha += 4) {
+        if (result.pixels[alpha]) return;
+    }
+    result.pixels.clear();
+}
+
+void copy_shell_icon(IWICImagingFactory* factory, const wchar_t* path, IconPixels& result) {
+    SHFILEINFOW info{};
+    if (!SHGetFileInfoW(path, 0, &info, sizeof(info), SHGFI_ICON | SHGFI_LARGEICON) || !info.hIcon)
+        return;
+    ComPtr<IWICBitmap> bitmap;
+    factory->CreateBitmapFromHICON(info.hIcon, bitmap.GetAddressOf());
+    DestroyIcon(info.hIcon);
+    copy_icon_pixels(factory, bitmap.Get(), result);
+}
+
 kalwer::LatestWorker<std::vector<std::wstring>,std::vector<IconPixels>> icon_worker([](std::vector<std::wstring> keys) {
     std::vector<IconPixels> output;
     const HRESULT initialized=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
@@ -2553,20 +2673,21 @@ kalwer::LatestWorker<std::vector<std::wstring>,std::vector<IconPixels>> icon_wor
                 if(SUCCEEDED(item.As(&images))) images->GetImage(SIZE{96,96},static_cast<SIIGBF>(SIIGBF_BIGGERSIZEOK|SIIGBF_ICONONLY),&image);
             }
             if(image) { factory->CreateBitmapFromHBITMAP(image,nullptr,WICBitmapUsePremultipliedAlpha,bitmap.GetAddressOf()); DeleteObject(image); }
-            if(factory && !bitmap) {
-                SHFILEINFOW info{};
-                if(SHGetFileInfoW(result.key.c_str(),0,&info,sizeof(info),SHGFI_ICON|SHGFI_LARGEICON) && info.hIcon) {
-                    factory->CreateBitmapFromHICON(info.hIcon,bitmap.GetAddressOf()); DestroyIcon(info.hIcon);
+            if (factory) {
+                copy_icon_pixels(factory.Get(), bitmap.Get(), result);
+                if (result.pixels.empty()) copy_shell_icon(factory.Get(), result.key.c_str(), result);
+                if (result.pixels.empty() && std::filesystem::path(result.key).extension() == L".lnk") {
+                    ComPtr<IShellLinkW> link;
+                    ComPtr<IPersistFile> persisted;
+                    wchar_t target[MAX_PATH]{};
+                    if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
+                            IID_PPV_ARGS(link.GetAddressOf()))) && SUCCEEDED(link.As(&persisted)) &&
+                        SUCCEEDED(persisted->Load(result.key.c_str(), STGM_READ)) &&
+                        SUCCEEDED(link->GetPath(target, MAX_PATH, nullptr, 0)) && target[0])
+                        copy_shell_icon(factory.Get(), target, result);
                 }
-            }
-            if(bitmap) {
-                ComPtr<IWICFormatConverter> converted;
-                factory->CreateFormatConverter(converted.GetAddressOf());
-                if(converted && SUCCEEDED(converted->Initialize(bitmap.Get(),GUID_WICPixelFormat32bppPBGRA,WICBitmapDitherTypeNone,nullptr,0,WICBitmapPaletteTypeCustom)) &&
-                   SUCCEEDED(converted->GetSize(&result.width,&result.height)) && result.width<=256 && result.height<=256) {
-                    result.pixels.resize(result.width*result.height*4);
-                    if(FAILED(converted->CopyPixels(nullptr,result.width*4,static_cast<UINT>(result.pixels.size()),result.pixels.data()))) result.pixels.clear();
-                }
+                trim_icon_padding(result);
+                soften_opaque_icon_tile(result);
             }
             output.push_back(std::move(result));
         }
@@ -2613,9 +2734,7 @@ void draw_special_icon(const AppEntry& result, float x, float y) {
     }
     auto& context = state.render.d2d_context;
     const D2D1_COLOR_F bright = color(0.62f, 0.91f, 0.70f, 0.96f);
-    const D2D1_COLOR_F dim = color(0.30f, 0.68f, 0.47f, 0.88f);
-    fill_round(x, y, x + 38, y + 38, 6.0f, color(0.0f, 0.13f, 0.072f, 0.96f));
-    stroke_round(x, y, x + 38, y + 38, 6.0f, 1.2f, dim);
+    fill_round(x + 2, y + 2, x + 36, y + 36, 16.0f, color(0.09f, 0.25f, 0.15f, 0.59f));
     set_brush(bright);
     if (result.link == L"::calculator") {
         stroke_round(x + 8, y + 5, x + 30, y + 33, 2.0f, 1.5f, bright);
@@ -2838,17 +2957,28 @@ void draw_results() {
         if (signal) {
             kalwer::signal_geometry::row(SignalPaint{render}, kResultX, y, kResultWidth, kRowHeight);
         } else {
-            fill_round(kResultX, y, kResultX + kResultWidth, y + kRowHeight, 10.0f,
-                       color(0.0f, 0.105f, 0.057f, 0.90f));
-            stroke_round(kResultX, y, kResultX + kResultWidth, y + kRowHeight, 10.0f,
-                         1.0f, color(0.31f, 0.68f, 0.47f, 0.20f));
+            fill_round(kResultX, y, kResultX + kResultWidth, y + kRowHeight, 11.0f,
+                       color(0.07f, 0.15f, 0.10f, 0.63f));
+            if (index + 1 < visible_end) {
+                fill_round(kResultX + 61, y + kRowHeight + 3, kResultX + kResultWidth - 14,
+                           y + kRowHeight + 4, .5f, color(0.39f, 0.64f, 0.46f, .15f));
+            }
         }
 
         if (!result.link.native().starts_with(L"::")) {
             if (ComPtr<ID2D1Bitmap1> icon = icon_for(result)) {
+                const auto size = icon->GetPixelSize();
+                const float scale = 34.f / std::max(size.width, size.height);
+                const float half_width = size.width * scale / 2.f;
+                const float half_height = size.height * scale / 2.f;
                 render.d2d_context->DrawBitmap(icon.Get(),
-                    D2D1::RectF(kResultX + 12, y + 10, kResultX + 50, y + 48),
-                    0.94f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+                    D2D1::RectF(kResultX + 31 - half_width, y + 29 - half_height,
+                                kResultX + 31 + half_width, y + 29 + half_height),
+                    1.f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+            } else {
+                const auto tint = color(.44f, .69f, .52f, .34f);
+                stroke_round(kResultX + 21, y + 20, kResultX + 41, y + 38, 4.f, 1.f, tint);
+                fill_round(kResultX + 24, y + 24, kResultX + 38, y + 25, .5f, tint);
             }
         } else {
             draw_special_icon(result, kResultX + 12, y + 10);
@@ -2862,10 +2992,6 @@ void draw_results() {
             draw_text(L"★", render.subtitle_format.Get(), kResultX + 548, y + 20,
                       kResultX + 567, y + 40, color(0.62f, 0.91f, 0.70f));
         }
-        std::wostringstream rank;
-        rank << std::setw(2) << std::setfill(L'0') << index + 1;
-        draw_text(rank.str(), render.subtitle_format.Get(), kResultX + 570, y + 20,
-                  kResultX + 597, y + 42, color(0.30f, 0.68f, 0.47f));
     }
     render.d2d_context->PopAxisAlignedClip();
     if (state.results.empty()) {

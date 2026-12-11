@@ -231,11 +231,13 @@ final class FilePopup extends Dialog {
   }
   @Override
   public void show() {
+    boolean entering = !isShowing();
     super.show();
     Window w = getWindow();
     w.setGravity(Gravity.TOP | Gravity.END);
     w.setLayout(Math.min(dp(420), activity.getResources().getDisplayMetrics().widthPixels - dp(20)),
         Math.min(dp(600), activity.getResources().getDisplayMetrics().heightPixels - dp(48)));
+    if (entering) LauncherMotion.enter(getWindow().getDecorView(), 14, 8, .988f, 0, 220);
   }
   void open() {
     show();

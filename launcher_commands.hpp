@@ -1,4 +1,5 @@
 #pragma once
+#include "download_service.hpp"
 #include <array>
 #include <string>
 #include <string_view>
@@ -19,6 +20,8 @@ inline constexpr std::array commands = {
     Command{"/kar", "Native arcade phone racing", ""},
     Command{"/memes", "Browse memes.aridlin.pl and upload memes", ""},
     Command{"/binup", "Upload files or text and copy Binup links", ""},
+    Command{video_download::command, "Download MP4 or MP3: /ytdownload [URL]", ""},
+    Command{video_download::server_command, "Set the video download server", ""},
     Command{"/file", "Browse files with thumbnails, preview and bookmarks: /file [path]", ""},
     Command{"/fred", "Fred: native Spectrum port in a larger popup", ""},
     Command{"/koom", "Doom-compatible Freedoom player", ""},
@@ -62,7 +65,7 @@ inline std::vector<const Command*> matching_commands(std::string prefix, bool av
     if(prefix=="/unlockall"){matches.push_back(&unlock);return matches;}
     if(prefix=="/doom"){matches.push_back(&secret);return matches;}
     if (!prefix.empty() && prefix.front() == '/')
-        for (const auto& command : commands) if ((availability_enabled || command.name!="/avaibility") && (command.name.starts_with(prefix) || ((command.name=="/delaypress" || command.name=="/file" || command.name=="/wad-import" || command.name=="/kar-import") && prefix.starts_with(std::string(command.name)+" ")))) {
+        for (const auto& command : commands) if ((availability_enabled || command.name!="/avaibility") && (command.name.starts_with(prefix) || ((command.name=="/delaypress" || command.name=="/file" || command.name=="/wad-import" || command.name=="/kar-import" || command.name==video_download::command || command.name==video_download::server_command) && prefix.starts_with(std::string(command.name)+" ")))) {
             if(command.name==prefix)matches.insert(matches.begin(),&command);
             else matches.push_back(&command);
         }
