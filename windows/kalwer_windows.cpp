@@ -140,7 +140,9 @@ std::wstring wide(const std::string& value) {
     return result;
 }
 
-std::string download_server;
+std::string download_server = kalwer::video_download::default_server;
+bool startup_answered = false;
+HWND startup_prompt_window = nullptr;
 
 std::filesystem::path local_data_directory() {
     PWSTR raw = nullptr;
@@ -173,7 +175,8 @@ bool version_is_newer(const std::wstring& candidate, const std::wstring& current
 }
 
 bool http_get(const std::wstring& url, std::vector<std::uint8_t>* body,
-              std::wstring* effective_url = nullptr) {
+              std::wstring* effective_url = nullptr, int receive_timeout = 30000,
+              std::size_t body_limit = 64u * 1024u * 1024u) {
     URL_COMPONENTSW components{};
     components.dwStructSize = sizeof(components);
     wchar_t host[512]{};
@@ -195,7 +198,7 @@ bool http_get(const std::wstring& url, std::vector<std::uint8_t>* body,
         L"Kalwer/0.3 automatic updater", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
         WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!session) return false;
-    WinHttpSetTimeouts(session, 4000, 4000, 4000, 30000);
+    WinHttpSetTimeouts(session, 4000, 4000, 4000, receive_timeout);
     HINTERNET connection = WinHttpConnect(
         session, std::wstring(host, components.dwHostNameLength).c_str(),
         components.nPort, 0);
@@ -239,7 +242,7 @@ bool http_get(const std::wstring& url, std::vector<std::uint8_t>* body,
             }
             if (!available) break;
             const std::size_t offset = body->size();
-            if (offset + available > 64u * 1024u * 1024u) {
+            if (offset + available > body_limit) {
                 okay = false;
                 break;
             }
@@ -913,7 +916,9 @@ void load_settings() {
         const std::string key = line.substr(0, separator);
         const std::string value = line.substr(separator + 1);
         if (key == "download_server") {
-            download_server = kalwer::video_download::endpoint(value).value_or("");
+            download_server = kalwer::video_download::endpoint(value).value_or(kalwer::video_download::default_server);
+        } else if (key == "startup_answered") {
+            startup_answered = value == "1";
         } else if (key == "prompt_retention_ms") {
             state.prompt_retention_ms = bounded_unsigned(value, 3000, 0, 30000);
         } else if (key == "popup_line_ms") {
@@ -936,7 +941,8 @@ void save_settings() {
            << "popup_line_ms=" << state.popup_line_ms << '\n'
            << "popup_expand_ms=" << state.popup_expand_ms << '\n'
            << "output_close_ms=" << state.output_close_ms << '\n'
-           << "download_server=" << download_server << '\n';
+           << "download_server=" << download_server << '\n'
+           << "startup_answered=" << startup_answered << '\n';
 }
 
 bool autostart_enabled() {
@@ -1215,7 +1221,10 @@ void adjust_setting(int direction) {
     };
     switch (state.selection) {
         case 0:
-            set_autostart(!autostart_enabled());
+            if (set_autostart(!autostart_enabled())) {
+                startup_answered = true;
+                save_settings();
+            }
             break;
         case 1:
             state.prompt_retention_ms = adjust(
@@ -2039,6 +2048,19 @@ void open_notes_command(const std::wstring &input) {
     p->notes_fetch(command);
 }
 
+struct DownloadCheck {
+    std::string endpoint;
+    std::wstring page;
+    bool available = false;
+};
+
+kalwer::LatestWorker<DownloadCheck, DownloadCheck> download_worker([](DownloadCheck check) {
+    std::vector<std::uint8_t> body;
+    check.available = http_get(wide(check.endpoint + "health"), &body, nullptr, 4000, 128)
+        && std::string(body.begin(), body.end()) == kalwer::video_download::health_response;
+    return check;
+});
+
 void open_video_download(bool configure) {
     const auto input = utf8(window_text(state.edit));
     const auto argument = kalwer::video_download::argument(input);
@@ -2052,16 +2074,8 @@ void open_video_download(bool configure) {
         open_popup({"VIDEO DOWNLOAD", kalwer::video_download::setup});
         return;
     }
-    if (download_server.empty()) {
-        open_popup({"VIDEO DOWNLOAD", kalwer::video_download::setup});
-        return;
-    }
-
-    const auto url = wide(kalwer::video_download::page_url(download_server, argument));
-    if (reinterpret_cast<INT_PTR>(ShellExecuteW(state.window, L"open", url.c_str(),
-                                               nullptr, nullptr, SW_SHOWNORMAL)) > 32)
-        hide_launcher();
-    else open_popup({"VIDEO DOWNLOAD", "Could not open the video downloader in your browser."});
+    download_worker.submit({download_server,
+        wide(kalwer::video_download::page_url(download_server, argument))});
 }
 
 void activate_selection(bool elevated = false) {
@@ -2595,38 +2609,6 @@ void trim_icon_padding(IconPixels& icon) {
     icon.pixels = std::move(cropped);
 }
 
-void soften_opaque_icon_tile(IconPixels& icon) {
-    if (icon.width != icon.height || icon.width < 16 || icon.pixels.empty()) return;
-    const UINT size = icon.width;
-    const auto at = [&](UINT x, UINT y) { return &icon.pixels[(y * size + x) * 4]; };
-    const BYTE* corner = at(0, 0);
-    const auto same_matte = [&](const BYTE* pixel) {
-        return pixel[3] >= 248 && std::abs(int(pixel[0]) - corner[0]) <= 18 &&
-            std::abs(int(pixel[1]) - corner[1]) <= 18 && std::abs(int(pixel[2]) - corner[2]) <= 18;
-    };
-    if (!same_matte(corner) || !same_matte(at(size - 1, 0)) ||
-        !same_matte(at(0, size - 1)) || !same_matte(at(size - 1, size - 1))) return;
-    unsigned filled = 0;
-    for (UINT edge = 0; edge < size; ++edge) {
-        filled += same_matte(at(edge, 0)) + same_matte(at(edge, size - 1))
-            + same_matte(at(0, edge)) + same_matte(at(size - 1, edge));
-    }
-    if (filled < size * 3) return;
-
-    const float radius = size * .23f;
-    const float center = size * .5f;
-    for (UINT y = 0; y < size; ++y) {
-        for (UINT x = 0; x < size; ++x) {
-            const float dx = std::max(0.f, std::abs(x + .5f - center) - (center - radius));
-            const float dy = std::max(0.f, std::abs(y + .5f - center) - (center - radius));
-            const float coverage = std::clamp(radius + .5f - std::hypot(dx, dy), 0.f, 1.f);
-            if (coverage == 1.f) continue;
-            for (int channel = 0; channel < 4; ++channel)
-                at(x, y)[channel] = static_cast<BYTE>(std::lround(at(x, y)[channel] * coverage));
-        }
-    }
-}
-
 void copy_icon_pixels(IWICImagingFactory* factory, IWICBitmap* bitmap, IconPixels& result) {
     if (!bitmap) return;
     ComPtr<IWICFormatConverter> converted;
@@ -2648,14 +2630,61 @@ void copy_icon_pixels(IWICImagingFactory* factory, IWICBitmap* bitmap, IconPixel
     result.pixels.clear();
 }
 
-void copy_shell_icon(IWICImagingFactory* factory, const wchar_t* path, IconPixels& result) {
-    SHFILEINFOW info{};
-    if (!SHGetFileInfoW(path, 0, &info, sizeof(info), SHGFI_ICON | SHGFI_LARGEICON) || !info.hIcon)
+void copy_icon_handle(IWICImagingFactory* factory, HICON icon, IconPixels& result) {
+    if (!icon) return;
+    ComPtr<IWICBitmap> bitmap;
+    factory->CreateBitmapFromHICON(icon, bitmap.GetAddressOf());
+    DestroyIcon(icon);
+    copy_icon_pixels(factory, bitmap.Get(), result);
+}
+
+void copy_shell_item_icon(IWICImagingFactory* factory, IShellItem* item, IconPixels& result) {
+    ComPtr<IShellItemImageFactory> images;
+    if (FAILED(item->QueryInterface(IID_PPV_ARGS(images.GetAddressOf())))) return;
+    HBITMAP image = nullptr;
+    if (FAILED(images->GetImage(SIZE{96,96},
+            static_cast<SIIGBF>(SIIGBF_BIGGERSIZEOK | SIIGBF_ICONONLY), &image)) || !image)
         return;
     ComPtr<IWICBitmap> bitmap;
-    factory->CreateBitmapFromHICON(info.hIcon, bitmap.GetAddressOf());
-    DestroyIcon(info.hIcon);
+    factory->CreateBitmapFromHBITMAP(image, nullptr, WICBitmapUsePremultipliedAlpha, bitmap.GetAddressOf());
+    DeleteObject(image);
     copy_icon_pixels(factory, bitmap.Get(), result);
+}
+
+void copy_resource_icon(IWICImagingFactory* factory, const wchar_t* location, int index, IconPixels& result) {
+    wchar_t expanded[32768]{};
+    const DWORD length = ExpandEnvironmentStringsW(location, expanded, ARRAYSIZE(expanded));
+    if (!length || length > ARRAYSIZE(expanded)) return;
+    HICON icon = nullptr;
+    if (SHDefExtractIconW(expanded, index, 0, &icon, nullptr, 64) != S_OK || !icon)
+        ExtractIconExW(expanded, index, &icon, nullptr, 1);
+    copy_icon_handle(factory, icon, result);
+}
+
+void copy_shortcut_icon(IWICImagingFactory* factory, IconPixels& result) {
+    ComPtr<IShellLinkW> link;
+    ComPtr<IPersistFile> persisted;
+    if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
+            IID_PPV_ARGS(link.GetAddressOf()))) || FAILED(link.As(&persisted)) ||
+        FAILED(persisted->Load(result.key.c_str(), STGM_READ))) return;
+
+    wchar_t location[MAX_PATH]{};
+    int index = 0;
+    if (SUCCEEDED(link->GetIconLocation(location, ARRAYSIZE(location), &index)) && location[0])
+        copy_resource_icon(factory, location, index, result);
+    if (!result.pixels.empty()) return;
+    wchar_t target[MAX_PATH]{};
+    if (SUCCEEDED(link->GetPath(target, ARRAYSIZE(target), nullptr, SLGP_RAWPATH)) && target[0])
+        copy_resource_icon(factory, target, 0, result);
+    if (!result.pixels.empty()) return;
+
+    PIDLIST_ABSOLUTE target_id = nullptr;
+    if (SUCCEEDED(link->GetIDList(&target_id)) && target_id) {
+        ComPtr<IShellItem> target_item;
+        if (SUCCEEDED(SHCreateItemFromIDList(target_id, IID_PPV_ARGS(target_item.GetAddressOf()))))
+            copy_shell_item_icon(factory, target_item.Get(), result);
+        CoTaskMemFree(target_id);
+    }
 }
 
 kalwer::LatestWorker<std::vector<std::wstring>,std::vector<IconPixels>> icon_worker([](std::vector<std::wstring> keys) {
@@ -2666,28 +2695,22 @@ kalwer::LatestWorker<std::vector<std::wstring>,std::vector<IconPixels>> icon_wor
         CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(factory.GetAddressOf()));
         for(auto& key:keys) {
             IconPixels result; result.key=std::move(key);
-            ComPtr<IShellItem> item; HBITMAP image=nullptr;
-            ComPtr<IWICBitmap> bitmap;
-            if(factory && SUCCEEDED(SHCreateItemFromParsingName(result.key.c_str(),nullptr,IID_PPV_ARGS(item.GetAddressOf())))) {
-                ComPtr<IShellItemImageFactory> images;
-                if(SUCCEEDED(item.As(&images))) images->GetImage(SIZE{96,96},static_cast<SIIGBF>(SIIGBF_BIGGERSIZEOK|SIIGBF_ICONONLY),&image);
-            }
-            if(image) { factory->CreateBitmapFromHBITMAP(image,nullptr,WICBitmapUsePremultipliedAlpha,bitmap.GetAddressOf()); DeleteObject(image); }
             if (factory) {
-                copy_icon_pixels(factory.Get(), bitmap.Get(), result);
-                if (result.pixels.empty()) copy_shell_icon(factory.Get(), result.key.c_str(), result);
-                if (result.pixels.empty() && std::filesystem::path(result.key).extension() == L".lnk") {
-                    ComPtr<IShellLinkW> link;
-                    ComPtr<IPersistFile> persisted;
-                    wchar_t target[MAX_PATH]{};
-                    if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
-                            IID_PPV_ARGS(link.GetAddressOf()))) && SUCCEEDED(link.As(&persisted)) &&
-                        SUCCEEDED(persisted->Load(result.key.c_str(), STGM_READ)) &&
-                        SUCCEEDED(link->GetPath(target, MAX_PATH, nullptr, 0)) && target[0])
-                        copy_shell_icon(factory.Get(), target, result);
+                if (lower_copy(std::filesystem::path(result.key).extension().wstring()) == L".lnk") {
+                    copy_shortcut_icon(factory.Get(), result);
+                } else {
+                    ComPtr<IShellItem> item;
+                    if (SUCCEEDED(SHCreateItemFromParsingName(result.key.c_str(), nullptr,
+                            IID_PPV_ARGS(item.GetAddressOf()))))
+                        copy_shell_item_icon(factory.Get(), item.Get(), result);
+                    if (result.pixels.empty()) {
+                        SHFILEINFOW info{};
+                        if (SHGetFileInfoW(result.key.c_str(), 0, &info, sizeof(info),
+                                          SHGFI_ICON | SHGFI_LARGEICON))
+                            copy_icon_handle(factory.Get(), info.hIcon, result);
+                    }
                 }
                 trim_icon_padding(result);
-                soften_opaque_icon_tile(result);
             }
             output.push_back(std::move(result));
         }
@@ -3762,6 +3785,107 @@ HRESULT position_and_resize() {
     return S_OK;
 }
 
+constexpr int kStartupYes = 301;
+constexpr int kStartupNo = 302;
+
+LRESULT CALLBACK startup_prompt_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+    switch (message) {
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT paint{};
+        HDC dc = BeginPaint(window, &paint);
+        RECT bounds{};
+        GetClientRect(window, &bounds);
+        HBRUSH background = CreateSolidBrush(RGB(9, 29, 19));
+        FillRect(dc, &bounds, background);
+        DeleteObject(background);
+        HBRUSH border = CreateSolidBrush(RGB(93, 177, 123));
+        FrameRect(dc, &bounds, border);
+        DeleteObject(border);
+        bounds.left += MulDiv(14, GetDpiForWindow(window), 96);
+        bounds.top += MulDiv(6, GetDpiForWindow(window), 96);
+        bounds.bottom = bounds.top + MulDiv(20, GetDpiForWindow(window), 96);
+        SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, RGB(210, 238, 219));
+        DrawTextW(dc, L"Start Kalwer when you sign in?", -1, &bounds, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        EndPaint(window, &paint);
+        return 0;
+    }
+    case WM_DRAWITEM: {
+        auto* button = reinterpret_cast<const DRAWITEMSTRUCT*>(lparam);
+        if (!button || button->CtlType != ODT_BUTTON) break;
+        const bool primary = button->CtlID == kStartupYes;
+        const bool pressed = (button->itemState & ODS_SELECTED) != 0;
+        const bool focused = (button->itemState & ODS_FOCUS) != 0;
+        HBRUSH fill = CreateSolidBrush(primary ? RGB(pressed ? 117 : 154, 216, 172)
+                                               : RGB(pressed ? 27 : 20, 54, 35));
+        FillRect(button->hDC, &button->rcItem, fill);
+        DeleteObject(fill);
+        SetTextColor(button->hDC, primary ? RGB(10, 32, 19) : RGB(210, 238, 219));
+        SetBkMode(button->hDC, TRANSPARENT);
+        RECT rect = button->rcItem;
+        DrawTextW(button->hDC, primary ? L"Yes" : L"No", -1, &rect,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        if (focused) { InflateRect(&rect, -2, -2); DrawFocusRect(button->hDC, &rect); }
+        return TRUE;
+    }
+    case WM_COMMAND:
+        if (LOWORD(wparam) == IDCANCEL) { DestroyWindow(window); return 0; }
+        if (LOWORD(wparam) == kStartupYes || LOWORD(wparam) == kStartupNo) {
+            if (LOWORD(wparam) == kStartupYes && !set_autostart(true)) {
+                MessageBoxW(window, L"Could not enable startup.", L"Kalwer", MB_OK | MB_ICONERROR);
+                return 0;
+            }
+            startup_answered = true;
+            save_settings();
+            DestroyWindow(window);
+            return 0;
+        }
+        break;
+    case WM_DESTROY:
+        startup_prompt_window = nullptr;
+        return 0;
+    }
+    return DefWindowProcW(window, message, wparam, lparam);
+}
+
+void show_startup_prompt() {
+    if (startup_answered || startup_prompt_window || autostart_enabled() || !elevated_command.empty()) return;
+    constexpr wchar_t name[] = L"Kalwer.SignInPrompt";
+    WNDCLASSW type{};
+    type.lpfnWndProc = startup_prompt_proc;
+    type.hInstance = state.instance;
+    type.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    type.lpszClassName = name;
+    if (!RegisterClassW(&type) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return;
+
+    RECT launcher{};
+    GetWindowRect(state.window, &launcher);
+    MONITORINFO monitor{sizeof(monitor)};
+    GetMonitorInfoW(MonitorFromWindow(state.window, MONITOR_DEFAULTTONEAREST), &monitor);
+    const int dpi = GetDpiForWindow(state.window);
+    const auto px = [dpi](int value) { return MulDiv(value, dpi, 96); };
+    const int y = std::max(int(monitor.rcWork.top), int(launcher.top) + px(kSearchY - 70));
+    startup_prompt_window = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_CONTROLPARENT,
+        name, L"Kalwer startup", WS_POPUP, launcher.left + px(kSearchX), y, px(330), px(66),
+        state.window, nullptr, state.instance, nullptr);
+    if (!startup_prompt_window) return;
+    HWND no_button = nullptr;
+    for (int id : {kStartupYes, kStartupNo}) {
+        const bool yes = id == kStartupYes;
+        auto button = CreateWindowExW(0, L"BUTTON", yes ? L"Yes" : L"No",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, px(yes ? 160 : 242), px(31),
+            px(72), px(25), startup_prompt_window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
+            state.instance, nullptr);
+        SendMessageW(button, WM_SETFONT, reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)), TRUE);
+        if (!yes) no_button = button;
+    }
+    ShowWindow(startup_prompt_window, SW_SHOW);
+    if (no_button) SetFocus(no_button);
+}
+
 void show_launcher() {
     update_banner.opened();
     const auto now = std::chrono::steady_clock::now();
@@ -3802,6 +3926,7 @@ void show_launcher() {
     SetFocus(state.edit);
     layout_inline_input();
     render_frame();
+    show_startup_prompt();
 }
 
 void finish_hide_launcher() {
@@ -3815,6 +3940,7 @@ void finish_hide_launcher() {
 void hide_launcher() {
     state.pending_activate=false;
     if (!state.visible || state.popup_open || state.closing) return;
+    if (startup_prompt_window) DestroyWindow(startup_prompt_window);
     state.restored_query = window_text(state.edit);
     state.restored_selection = state.selection;
     state.restored_scroll = state.scroll_offset;
@@ -4181,6 +4307,14 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
             if(state.popup_browser&&state.popup_browser->poll())state.render_dirty=true;
             poll_files();
             poll_icons();
+            if (auto reply = download_worker.poll(); reply && state.visible && !state.closing &&
+                !state.popup_open && reply->value.endpoint == download_server) {
+                const auto& result = reply->value;
+                if (!result.available) open_popup({"VIDEO DOWNLOAD", kalwer::video_download::unavailable});
+                else if (reinterpret_cast<INT_PTR>(ShellExecuteW(state.window, L"open",
+                         result.page.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) > 32) hide_launcher();
+                else open_popup({"VIDEO DOWNLOAD", "Could not open the video downloader in your browser."});
+            }
             if (state.icons_deferred) {
                 const auto idle = std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now() - state.last_input_at).count();
@@ -4404,6 +4538,7 @@ auto p=state.popup_browser;auto path=p->preview?p->selected:p->visible.empty()?s
             }
             if (LOWORD(wparam) != WA_INACTIVE) SetFocus(multiline_edit?multiline_edit:state.edit);
             if (LOWORD(wparam) == WA_INACTIVE && state.visible && !state.popup_open &&
+                (!startup_prompt_window || reinterpret_cast<HWND>(lparam) != startup_prompt_window) &&
                 !running_under_wine()) {
                 hide_launcher();
             }
@@ -4519,8 +4654,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
 
     if(elevated_command.empty())install_send_to();
     if(!startup_shared_files.empty())show_shared_files(startup_shared_files);
+    else if (elevated_command.empty() && !startup_answered && !autostart_enabled()) show_launcher();
     MSG message{};
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+        if(startup_prompt_window && IsDialogMessageW(startup_prompt_window,&message)) continue;
         if(state.settings_window && IsDialogMessageW(state.settings_window,&message)) continue;
         TranslateMessage(&message);
         DispatchMessageW(&message);

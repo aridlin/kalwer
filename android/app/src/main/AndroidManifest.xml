@@ -13,7 +13,7 @@
     </queries>
     <application android:label="Kalwer" android:icon="@drawable/ic_kalwer"
         android:theme="@style/Theme.Kalwer" android:allowBackup="false"
-        android:supportsRtl="true">
+        android:supportsRtl="true" android:networkSecurityConfig="@xml/network_security">
         <receiver android:name=".SearchWidget" android:exported="false" android:label="@string/widget_name">
             <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE" /></intent-filter>
             <meta-data android:name="android.appwidget.provider" android:resource="@xml/search_widget" />

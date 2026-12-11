@@ -151,6 +151,9 @@ public final class MainActivity extends Activity {
     }
     private static final String DOWNLOAD = "/ytdownload";
     private static final String DOWNLOAD_SERVER = "/ytdownload-server";
+    private static final String DEFAULT_DOWNLOAD_SERVER = "https://prol.aridlin.pl/ytdownload/";
+    private static final String DOWNLOAD_UNAVAILABLE = "The download server is on from 08:00 to 22:30 Warsaw time.";
+    private boolean checkingDownload;
 
     private void configureDownload(String supplied, String link) {
         if (supplied != null && !supplied.trim().isEmpty()) {
@@ -169,7 +172,7 @@ public final class MainActivity extends Activity {
         address.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_URI);
         address.setSingleLine(true);
         address.setHint("https://");
-        address.setText(prefs.getString("download_server", ""));
+        address.setText(prefs.getString("download_server", DEFAULT_DOWNLOAD_SERVER));
         FrameLayout field = new FrameLayout(this);
         field.setPadding(dp(24), dp(6), dp(24), 0);
         field.addView(address);
@@ -205,14 +208,43 @@ public final class MainActivity extends Activity {
     }
 
     private void downloadVideo(String link) {
-        String server = downloadEndpoint(prefs.getString("download_server", ""));
-        if (server == null) {
-            configureDownload(null, link);
-            return;
-        }
+        if (checkingDownload) return;
+        String saved = downloadEndpoint(prefs.getString("download_server", DEFAULT_DOWNLOAD_SERVER));
+        String server = saved == null ? DEFAULT_DOWNLOAD_SERVER : saved;
         Uri.Builder page = Uri.parse(server).buildUpon();
         if (!link.isEmpty()) page.encodedFragment("url=" + Uri.encode(link));
-        launch(new Intent(Intent.ACTION_VIEW, page.build()));
+        Uri destination = page.build();
+        checkingDownload = true;
+        new Thread(() -> {
+            boolean available = downloadServerReady(server);
+            runOnUiThread(() -> {
+                checkingDownload = false;
+                if (isDestroyed() || isFinishing() || !hasWindowFocus()) return;
+                if (available) launch(new Intent(Intent.ACTION_VIEW, destination));
+                else new AlertDialog.Builder(this).setTitle("Video download")
+                        .setMessage(DOWNLOAD_UNAVAILABLE).setPositiveButton("OK", null).show();
+            });
+        }, "Kalwer download check").start();
+    }
+
+    private static boolean downloadServerReady(String server) {
+        java.net.HttpURLConnection connection = null;
+        try {
+            connection = (java.net.HttpURLConnection) new java.net.URL(server + "health").openConnection();
+            connection.setInstanceFollowRedirects(false);
+            connection.setConnectTimeout(4000);
+            connection.setReadTimeout(4000);
+            if (connection.getResponseCode() != 200) return false;
+            try (java.io.InputStream body = new java.io.BufferedInputStream(connection.getInputStream())) {
+                for (char expected : "kalwer-ytdownload-v1\n".toCharArray())
+                    if (body.read() != expected) return false;
+                return body.read() == -1;
+            }
+        } catch (java.io.IOException error) {
+            return false;
+        } finally {
+            if (connection != null) connection.disconnect();
+        }
     }
 
     private boolean handleShare(Intent intent){

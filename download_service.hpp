@@ -10,6 +10,9 @@ namespace kalwer::video_download {
 inline constexpr std::string_view command = "/ytdownload";
 inline constexpr std::string_view server_command = "/ytdownload-server";
 inline constexpr const char* setup = "Set the server with /ytdownload-server <HTTPS URL>.";
+inline constexpr const char* default_server = "https://prol.aridlin.pl/ytdownload/";
+inline constexpr std::string_view health_response = "kalwer-ytdownload-v1\n";
+inline constexpr const char* unavailable = "The download server is on from 08:00 to 22:30 Warsaw time.";
 
 inline std::string_view argument(std::string_view input) {
     const auto separator = input.find(' ');

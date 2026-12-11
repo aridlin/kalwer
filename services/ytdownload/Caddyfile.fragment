@@ -1,0 +1,5 @@
+# Import or insert inside the existing https://prol.aridlin.pl site block.
+redir /ytdownload /ytdownload/ 308
+handle_path /ytdownload/* {
+    reverse_proxy 127.0.0.1:8079
+}

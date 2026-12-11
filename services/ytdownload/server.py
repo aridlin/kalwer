@@ -205,7 +205,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/health":
-            self.send_data(200, "text/plain", b"ok\n")
+            self.send_data(200, "text/plain", b"kalwer-ytdownload-v1\n")
         elif self.authorized():
             asset = {
                 "/": ("index.html", "text/html; charset=utf-8"),

@@ -204,7 +204,10 @@ struct State {
     std::vector<CommandJob> jobs;
     gint64 hidden_us = 0;
     bool hide_on_blur = false, notice_wide = false;
-    std::string download_server;
+    std::string download_server = kalwer::video_download::default_server;
+    bool download_checking = false;
+    bool startup_answered = false;
+    GtkWidget* settings_startup = nullptr;
     guint blur_source = 0;
     double notice_outline = kBarOutline;
     std::string notice_icon = "timer";
@@ -282,6 +285,45 @@ bool run_capture(gchar* const argv[], std::string& output) {
     g_free(standard_error);
     if (error) g_error_free(error);
     return okay;
+}
+
+std::string autostart_path() {
+    return std::string(g_get_user_config_dir()) + "/autostart/kalwer.desktop";
+}
+
+bool systemd_autostart_enabled() {
+    if (!std::getenv("XDG_RUNTIME_DIR")) return false;
+    gchar* argv[] = {const_cast<gchar*>("systemctl"), const_cast<gchar*>("--user"),
+        const_cast<gchar*>("--quiet"), const_cast<gchar*>("is-enabled"),
+        const_cast<gchar*>("kalwer.service"), nullptr};
+    std::string output;
+    return run_capture(argv, output);
+}
+
+bool set_launcher_autostart(bool enabled) {
+    const auto path = autostart_path();
+    if (!enabled) return g_unlink(path.c_str()) == 0 || errno == ENOENT;
+    gchar* executable = g_file_read_link("/proc/self/exe", nullptr);
+    if (!executable) return false;
+    std::string exec = "\"";
+    for (const char* character = executable; *character; ++character) {
+        if (std::string_view("\\\"$`").find(*character) != std::string_view::npos) exec += '\\';
+        if (*character == '%') exec += '%';
+        exec += *character;
+    }
+    exec += "\" --daemon";
+    g_free(executable);
+    gchar* parent = g_path_get_dirname(path.c_str());
+    const bool ready = g_mkdir_with_parents(parent, 0700) == 0;
+    g_free(parent);
+    if (!ready) return false;
+    auto* entry = g_key_file_new();
+    g_key_file_set_string(entry, "Desktop Entry", "Type", "Application");
+    g_key_file_set_string(entry, "Desktop Entry", "Name", "Kalwer");
+    g_key_file_set_string(entry, "Desktop Entry", "Exec", exec.c_str());
+    const bool saved = g_key_file_save_to_file(entry, path.c_str(), nullptr);
+    g_key_file_unref(entry);
+    return saved;
 }
 
 kalwer::UpdateStatus update_status;
@@ -600,9 +642,10 @@ void load_settings() {
     GKeyFile* file = g_key_file_new();
     if (g_key_file_load_from_file(file, path, G_KEY_FILE_NONE, nullptr)) {
         if (auto* server = g_key_file_get_string(file, "downloads", "server", nullptr)) {
-            state.download_server = kalwer::video_download::endpoint(server).value_or("");
+            state.download_server = kalwer::video_download::endpoint(server).value_or(kalwer::video_download::default_server);
             g_free(server);
         }
+        state.startup_answered = g_key_file_get_boolean(file, "launcher", "startup_answered", nullptr);
         state.hide_on_blur=g_key_file_get_boolean(file,"launcher","hide_on_focus_loss",nullptr);
         state.notice_wide=g_key_file_get_boolean(file,"notification","wide",nullptr);
         GError* outline_error=nullptr;
@@ -637,6 +680,7 @@ void save_settings() {
     if (!state.download_server.empty())
         g_key_file_set_string(file, "downloads", "server", state.download_server.c_str());
     g_key_file_set_boolean(file,"launcher","hide_on_focus_loss",state.hide_on_blur);
+    g_key_file_set_boolean(file, "launcher", "startup_answered", state.startup_answered);
     g_key_file_set_boolean(file,"notification","wide",state.notice_wide);
     g_key_file_set_double(file,"notification","outline",state.notice_outline);
     g_key_file_set_string(file,"notification","delaypress_icon",state.notice_icon.c_str());
@@ -1618,6 +1662,52 @@ void show_popup();
 #include "notification_gtk.hpp"
 #include "availability_gtk.hpp"
 
+namespace startup_prompt {
+notice::Card card;
+
+void show() {
+    if (state.startup_answered || card.window || systemd_autostart_enabled() ||
+        g_file_test(autostart_path().c_str(), G_FILE_TEST_EXISTS)) return;
+    auto* monitor = kalwer::popup_monitor(GTK_WINDOW(state.window));
+    if (!monitor) return;
+    GdkRectangle area{};
+    gdk_monitor_get_workarea(monitor, &area);
+    auto* buttons = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    auto* yes = availability::make_button("Yes");
+    auto* no = availability::make_button("No");
+    for (auto* button : {yes, no}) {
+        gtk_box_pack_start(GTK_BOX(buttons), button, TRUE, TRUE, 0);
+        g_signal_connect(button, "clicked", G_CALLBACK(+[](GtkButton*, gpointer enabled) {
+            if (enabled && !set_launcher_autostart(true)) {
+                card.title = "Could not enable startup";
+                gtk_widget_queue_draw(card.window);
+                return;
+            }
+            state.startup_answered = true;
+            save_settings();
+            card.slide(false);
+        }), GINT_TO_POINTER(button == yes));
+    }
+    card.layout = notice::Layout::wide;
+    card.title = "Start Kalwer when you sign in?";
+    card.progress = 0;
+    notice::open_top_card(card, monitor, area, buttons, notice::Content::buttons);
+    card.slide(true);
+    g_signal_connect(card.window, "key-press-event",
+        G_CALLBACK(+[](GtkWidget*, GdkEventKey* event, gpointer) -> gboolean {
+            if (event->keyval != GDK_KEY_Escape) return FALSE;
+            card.slide(false);
+            return TRUE;
+        }), nullptr);
+    g_signal_connect(card.window, "delete-event",
+        G_CALLBACK(+[](GtkWidget*, GdkEvent*, gpointer) -> gboolean {
+            card.slide(false);
+            return TRUE;
+        }), nullptr);
+}
+}
+
+
 GSocketService* sudo_prompt_service = nullptr;
 
 void finish_hide_kalwer() {
@@ -1631,6 +1721,7 @@ void finish_hide_kalwer() {
 
 void hide_kalwer() {
     if (state.closing) return;
+    startup_prompt::card.close();
     stop_query();
     if (state.query_delay_source) {
         g_source_remove(state.query_delay_source);
@@ -2581,20 +2672,43 @@ void open_video_download(bool configure) {
         open_popup({"VIDEO DOWNLOAD", kalwer::video_download::setup});
         return;
     }
-    if (state.download_server.empty()) {
-        open_popup({"VIDEO DOWNLOAD", kalwer::video_download::setup});
-        return;
-    }
-
-    const auto url = kalwer::video_download::page_url(state.download_server, argument);
-    GError* error = nullptr;
-    if (g_app_info_launch_default_for_uri(url.c_str(), nullptr, &error)) hide_kalwer();
-    else open_popup({"VIDEO DOWNLOAD", "Could not open the video downloader in your browser."});
-    g_clear_error(&error);
+    if (state.download_checking) return;
+    state.download_checking = true;
+    using Check = std::pair<std::string, std::string>;
+    auto* task = g_task_new(nullptr, nullptr, +[](GObject*, GAsyncResult* result, gpointer) {
+        state.download_checking = false;
+        auto* task = G_TASK(result);
+        const auto& check = *static_cast<const Check*>(g_task_get_task_data(task));
+        const bool available = g_task_propagate_boolean(task, nullptr);
+        if (!state.window || !gtk_widget_get_visible(state.window) || state.closing ||
+            state.output_window || check.first != state.download_server + "health") return;
+        if (!available) {
+            open_popup({"VIDEO DOWNLOAD", kalwer::video_download::unavailable});
+            return;
+        }
+        GError* error = nullptr;
+        if (g_app_info_launch_default_for_uri(check.second.c_str(), nullptr, &error)) hide_kalwer();
+        else open_popup({"VIDEO DOWNLOAD", "Could not open the video downloader in your browser."});
+        g_clear_error(&error);
+    }, nullptr);
+    g_task_set_task_data(task, new Check{state.download_server + "health",
+        kalwer::video_download::page_url(state.download_server, argument)},
+        +[](gpointer data) { delete static_cast<Check*>(data); });
+    g_task_run_in_thread(task, +[](GTask* task, gpointer, gpointer data, GCancellable*) {
+        bool available = false;
+        try {
+            kalwer::services::Http http;
+            available = http.request(static_cast<Check*>(data)->first, "GET", {}, {}, nullptr, 4)
+                == kalwer::video_download::health_response;
+        } catch (const std::exception&) {}
+        g_task_return_boolean(task, available);
+    });
+    g_object_unref(task);
 }
 
 void dismiss_popup() {
-    if (availability::choices) availability::close_picker();
+    if (startup_prompt::card.window) startup_prompt::card.slide(false);
+    else if (availability::choices) availability::close_picker();
     else if (sudo_prompt::password) sudo_prompt::close(false);
     else if (state.output_window) close_output_and_kalwer();
     else hide_kalwer();
@@ -3019,6 +3133,7 @@ gboolean poll_files(gpointer) {
 }
 
 void clear_settings_widgets() {
+    state.settings_startup = nullptr;
     state.settings_window = nullptr;
     state.settings_prompt_retention = nullptr;
     state.settings_popup_line = nullptr;
@@ -3032,6 +3147,14 @@ void close_settings_window() {
 }
 
 void save_settings_window(GtkButton*, gpointer) {
+    if (state.settings_startup && gtk_widget_get_sensitive(state.settings_startup)) {
+        const bool enabled = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(state.settings_startup));
+        const bool currently_enabled = g_file_test(autostart_path().c_str(), G_FILE_TEST_EXISTS);
+        if (enabled != currently_enabled) {
+            if (set_launcher_autostart(enabled)) state.startup_answered = true;
+            else open_popup({"STARTUP", "Could not change the startup setting."});
+        }
+    }
     state.hide_on_blur=gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(state.settings_blur));
     state.notice_wide=gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(state.settings_notice_wide));
     state.notice_outline=gtk_spin_button_get_value(GTK_SPIN_BUTTON(state.settings_outline));
@@ -3185,6 +3308,14 @@ void show_settings_window() {
     state.settings_notice_icon=gtk_entry_new();
     gtk_entry_set_text(GTK_ENTRY(state.settings_notice_icon),state.notice_icon.c_str());
     add_settings_row(grid,15,"DELAYPRESS ICON","timer, an icon name, or an image path (empty: Kalwer)",state.settings_notice_icon);
+    state.settings_startup = gtk_check_button_new();
+    const bool managed_startup = systemd_autostart_enabled();
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(state.settings_startup),
+        managed_startup || g_file_test(autostart_path().c_str(), G_FILE_TEST_EXISTS));
+    gtk_widget_set_sensitive(state.settings_startup, !managed_startup);
+    add_settings_row(grid, 16, "START AT SIGN-IN",
+                     managed_startup ? "Managed by the Kalwer user service" : "Launch Kalwer in the background",
+                     state.settings_startup);
     auto* scroll=gtk_scrolled_window_new(nullptr,nullptr);gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll),GTK_POLICY_NEVER,GTK_POLICY_AUTOMATIC);
     gtk_widget_set_size_request(scroll,-1,400);gtk_container_add(GTK_CONTAINER(scroll),grid_widget);gtk_box_pack_start(GTK_BOX(outer),scroll,TRUE,TRUE,0);
     GtkWidget* config_hint=gtk_label_new("/config-save and /config-load save and restore your preset");
@@ -4030,6 +4161,14 @@ void show_popup() {
     focus_launcher_input();
     g_timeout_add(35, focus_kalwer, nullptr);
     g_timeout_add(180, focus_kalwer, nullptr);
+    if (!state.startup_answered) {
+        g_timeout_add(260, +[](gpointer) -> gboolean {
+            if (state.window && gtk_widget_get_visible(state.window) && !state.closing &&
+                !state.output_window && !gtk_entry_get_text_length(GTK_ENTRY(state.entry)))
+                startup_prompt::show();
+            return G_SOURCE_REMOVE;
+        }, nullptr);
+    }
     ensure_animation();
     if (std::string(gtk_entry_get_text(GTK_ENTRY(state.entry))).starts_with('*')) notes_results();
     else if (!restore_recent || state.query_pending) schedule_query(8);
@@ -4199,6 +4338,7 @@ void activate(GtkApplication* app, gpointer) {
 }
 
 void cleanup() {
+    startup_prompt::card.close();
     if (state.blur_source) g_source_remove(state.blur_source);
     sudo_prompt::cleanup();
     availability::stop();
