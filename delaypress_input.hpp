@@ -3,9 +3,8 @@
 #include <linux/uinput.h>
 #include <fcntl.h>
 #include <unistd.h>
-#include <charconv>
+#include "delayed_input_command.hpp"
 #include <optional>
-#include <sstream>
 #include <string>
 #include <vector>
 #include <unordered_map>
@@ -87,24 +86,10 @@ struct Request {
     const MouseButton* mouse=nullptr;
 };
 inline std::optional<Request> parse(const std::string& command) {
-    std::istringstream in(command);
-    std::string verb, key, delay, extra;
-    if (!(in >> verb >> key >> delay) || in >> extra || g_ascii_strcasecmp(verb.c_str(), "/delaypress"))
-        return {};
-    auto duration=[](std::string_view value) {
-        if (value.ends_with('s') || value.ends_with('S')) value.remove_suffix(1);
-        int seconds=0;
-        auto [end,error]=std::from_chars(value.data(),value.data()+value.size(),seconds);
-        return error==std::errc{} && end==value.data()+value.size() && seconds>=1 && seconds<=86400
-            ? seconds : 0;
-    };
-    int seconds=duration(delay);
-    const int first_seconds=duration(key);
-    if (first_seconds && (!seconds || key.ends_with('s') || key.ends_with('S'))) {
-        std::swap(key,delay);
-        seconds=first_seconds;
-    }
-    if (!seconds) return {};
+    auto parsed = parse_command(command);
+    if (!parsed) return {};
+    const auto& key = parsed->input;
+    const int seconds = parsed->seconds;
     for (const auto& button : mouse_buttons)
         if (!g_ascii_strcasecmp(button.name,key.c_str()))
             return Request{keys[0],seconds,button.label,{},&button};

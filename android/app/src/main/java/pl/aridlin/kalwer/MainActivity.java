@@ -74,9 +74,10 @@ public final class MainActivity extends Activity {
     private FilePopup filePopup;
     private ServicePopup servicePopup;
     private AppUpdates updates;
+    private final Notes notes = new Notes(this);
     boolean updatesVisible(){return !isFinishing() && !isDestroyed() && gamePopup==null && filePopup==null && servicePopup==null && hasWindowFocus();}
     private String rewardedCalculation="";
-    private static final int IMPORT_WAD=904;
+    private static final int IMPORT_WAD=904, IMPORT_KAR=905;
     private static final String[] GAME_COMMANDS={"/snake","/minesweeper","/peggle","/pvz","/chess","/shop","/tetris","/breakout","/kar","/koom","/games"};
     private static final String[] GAME_NAMES={"Snake","Minesweeper","Peggle","Garden Defense","Chess","Koin Shop","Tetris","Breakout","Kar","Koom","Games"};
     private void addPassive(int amount){long total=prefs.getLong("passive_koins",0);if(total<999999999999L-amount)prefs.edit().putLong("passive_koins",total+amount).apply();}
@@ -84,7 +85,7 @@ public final class MainActivity extends Activity {
         if(gamePopup!=null)return;
         query.clearFocus();query.removeCallbacks(showIme);((InputMethodManager)getSystemService(INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(query.getWindowToken(),0);
         root.setVisibility(View.INVISIBLE);
-        try{gamePopup=new GamePopup(this,kind,popupSnapshot,()->startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE),IMPORT_WAD),this::finish,unlock);gamePopup.show();}
+        try{gamePopup=new GamePopup(this,kind,popupSnapshot,()->pickGamePack(false),this::finish,unlock);gamePopup.show();}
         catch(RuntimeException | LinkageError e){gamePopup=null;root.setVisibility(View.VISIBLE);Toast.makeText(this,"Could not open native games: "+e.getMessage(),Toast.LENGTH_LONG).show();}
     }
 
@@ -234,7 +235,7 @@ public final class MainActivity extends Activity {
         launcherNotice = null;
     }
 
-    private void showLauncherNotice(String message) {
+    void showLauncherNotice(String message) {
         closeLauncherNotice();
         if (searchPanel == null || !searchPanel.isShown() || searchPanel.getWidth() == 0) return;
         TextView body = text(message, 12, TEXT);
@@ -562,6 +563,13 @@ public final class MainActivity extends Activity {
         } else if(q.equals("/categories")){results.add(new Result("Manage app groups","Create and edit &group shortcuts","",()->AppGroups.manage(this,prefs,apps,this::refreshResults),null));
         } else if(q.equals("/updates")){
             results.add(new Result("Kalwer updates","Check and install updates","↓",()->updates.check(true),null));
+        } else if (q.startsWith("*")) {
+            Notes.Command note = Notes.parse(q);
+            results.add(new Result(note.title(), note.text(), "*", () -> notes.open(note), null));
+        } else if (q.startsWith(":")) {
+            String filter = q.substring(1).trim();
+            results.add(new Result("Find files", filter.isEmpty() ? "Browse folders and files" : filter,
+                    "▤", () -> openFiles(true, filter), null));
         } else if (q.equals("/settings") || q.equals("/config")) {
             results.add(new Result("Kalwer settings", "Transparency, query memory & controls", "⚙", this::settings, null));
         } else if(q.startsWith("/")) {
@@ -576,6 +584,21 @@ public final class MainActivity extends Activity {
                 results.add(new Result("Download server", "Set the video download server", "⚙",
                         () -> configureDownload(address, null), null));
             }
+            addCommand(command, "/help", "Help", "Commands and shortcuts", () -> showHelp(false));
+            addCommand(command, "/about", "About Kalwer", "Version and credits", () -> showHelp(true));
+            addCommand(command, "/apps", "Apps", "Search installed apps", () -> setQuery(""));
+            addCommand(command, "/files", "Find files", "Search a selected folder", () -> setQuery(":"));
+            if (command.startsWith("/files ")) {
+                String filter = q.substring("/files ".length()).trim();
+                results.add(new Result("Find files", filter, "▤", () -> openFiles(true, filter), null));
+            }
+            addCommand(command, "/web", "Web search", "Search Google", () -> setQuery("? "));
+            if (command.startsWith("/web ")) addGoogle(q.substring("/web ".length()));
+            addCommand(command, "/config-save", "Export appearance", "Save an appearance preset", () -> pickConfig(true));
+            addCommand(command, "/config-load", "Import appearance", "Restore an appearance preset", () -> pickConfig(false));
+            addCommand(command, "/wad-import", "Import WAD", "Open a Doom-compatible WAD", () -> pickGamePack(false));
+            addCommand(command, "/kar-import", "Import Kar artwork", "Open a .karp and optional .kars file", () -> pickGamePack(true));
+            addCommand(command, "/exit", "Close Kalwer", "", this::finish);
             if("/memes".startsWith(q))results.add(new Result("Memes","Browse and upload","▧",()->openService(true),null));
             if("/binup".startsWith(q))results.add(new Result("Binup","Files and text","↑",()->openService(false),null));
             if("/file".startsWith(q) || q.startsWith("/file "))results.add(new Result("Files","Browse, preview, copy and share","▤",()->openFiles(true),null));
@@ -626,11 +649,61 @@ public final class MainActivity extends Activity {
         adapter.notifyDataSetChanged();
     }
 
-    private void openFiles(boolean pick){
+    private void addCommand(String query, String command, String title, String detail, Runnable action) {
+        if (command.startsWith(query)) {
+            Result row = new Result(title, detail, "", action, null);
+            if (command.equals(query)) results.add(0, row);
+            else results.add(row);
+        }
+    }
+
+    private void showHelp(boolean about) {
+        String body;
+        String title;
+        if (about) {
+            title = "About Kalwer";
+            try {
+                body = "Kalwer " + getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+            } catch (android.content.pm.PackageManager.NameNotFoundException ignored) {
+                body = "Kalwer";
+            }
+        } else {
+            title = "Kalwer help";
+            body = "Type a name to find an app. Hold an app to pin it.\n\n"
+                    + "? searches the web. : searches a selected file folder.\n"
+                    + "& opens app groups. + finds Unicode. > opens phone actions.\n\n"
+                    + "/file · Browse, preview and share files\n"
+                    + "/ytdownload · Download an MP4 or MP3\n"
+                    + "/binup and /memes · Browse and share\n"
+                    + "* · Save, read and search synced notes\n"
+                    + "/games · Native games\n"
+                    + "/config · Appearance and controls\n"
+                    + "/updates · Check for a newer version";
+        }
+        new AlertDialog.Builder(this).setTitle(title).setMessage(body)
+                .setPositiveButton("Close", null).show();
+    }
+
+    private void pickConfig(boolean export) {
+        Intent picker = new Intent(export ? Intent.ACTION_CREATE_DOCUMENT : Intent.ACTION_OPEN_DOCUMENT)
+                .setType("application/json").addCategory(Intent.CATEGORY_OPENABLE);
+        if (export) picker.putExtra(Intent.EXTRA_TITLE, "kalwer-config.json");
+        startActivityForResult(picker, export ? EXPORT_CONFIG : IMPORT_CONFIG);
+    }
+
+    private void pickGamePack(boolean kar) {
+        Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE);
+        if (kar) picker.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        startActivityForResult(picker, kar ? IMPORT_KAR : IMPORT_WAD);
+    }
+
+    private void openFiles(boolean pick) { openFiles(pick, ""); }
+
+    private void openFiles(boolean pick, String filter){
         if(filePopup!=null){filePopup.show();return;}
         query.clearFocus();query.removeCallbacks(showIme);((InputMethodManager)getSystemService(INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(query.getWindowToken(),0);root.setVisibility(View.INVISIBLE);
         filePopup=new FilePopup(this,prefs,popupSnapshot,()->{filePopup=null;root.setVisibility(View.VISIBLE);showKeyboard();});
-        if(pick)filePopup.open();else filePopup.show();
+        if(pick)filePopup.open(filter);else filePopup.show();
     }
     private void categoryResults(String q){
         String[] parts=q.substring(1).split("\\s+",2);String name=parts[0].toLowerCase(java.util.Locale.ROOT);String filter=parts.length>1?parts[1]:"";
@@ -648,7 +721,7 @@ public final class MainActivity extends Activity {
     private void submit() {
         if(gamePopup!=null || filePopup!=null)return;
         String q = query.getText().toString().trim();
-        if (!catalogReady && !q.startsWith("?") && !q.startsWith(">") && !q.startsWith("/") && !q.startsWith("+") && !q.startsWith("&")
+        if (!catalogReady && !q.startsWith("?") && !q.startsWith(">") && !q.startsWith("/") && !q.startsWith("+") && !q.startsWith("&") && !q.startsWith(":") && !q.startsWith("*")
                 && SearchLogic.calculate(q) == null) {
             pendingSubmit = query.getText().toString();
             status.setText(R.string.apps_waiting);
@@ -664,7 +737,7 @@ public final class MainActivity extends Activity {
         results.get(position).action.run();
     }
 
-    private void launch(Intent intent) {
+    void launch(Intent intent) {
         try { startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));if(Intent.ACTION_MAIN.equals(intent.getAction()))addPassive(2); finish(); }
         catch (ActivityNotFoundException | SecurityException e) {
             Toast.makeText(this, "No available app can open this action", Toast.LENGTH_LONG).show();
@@ -755,8 +828,8 @@ public final class MainActivity extends Activity {
         addChoice(box,"Dither pixel size",new String[]{"1","2","3","4","5","6","7","8"},Appearance.scale-1,index->{Appearance.scale=index+1;prefs.edit().putInt("dither_scale",index+1).apply();});
         box.addView(button("REFRESH BACKDROP","Take a new backdrop snapshot",()->{if(dialog[0]!=null)dialog[0].dismiss();requestBackdrop();}));
         box.addView(text("Dither modes use one screen snapshot with Android consent. Halftone needs no capture.",12,MUTED));
-        box.addView(button("EXPORT CONFIG","Export appearance config",()->startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("application/json").addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_TITLE,"kalwer-config.json"),EXPORT_CONFIG)));
-        box.addView(button("IMPORT CONFIG","Import appearance config",()->startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("application/json").addCategory(Intent.CATEGORY_OPENABLE),IMPORT_CONFIG)));
+        box.addView(button("EXPORT CONFIG","Export appearance config",()->pickConfig(true)));
+        box.addView(button("IMPORT CONFIG","Import appearance config",()->pickConfig(false)));
         TextView opacity = text("", 14, TEXT);
         box.addView(opacity);
         SeekBar alpha = new SeekBar(this);
@@ -829,18 +902,20 @@ public final class MainActivity extends Activity {
         super.onActivityResult(request,result,data);
         if(request==ServicePopup.PICK||request==ServicePopup.KEY){if(servicePopup!=null)servicePopup.result(request,result,data);return;}
         if(request==FilePopup.PICK_FILE || request==FilePopup.PICK_FOLDER){if(filePopup==null)openFiles(false);filePopup.result(request,result,data);return;}
-        if(request==IMPORT_WAD){
-            if(result==RESULT_OK && data!=null && data.getData()!=null){Uri uri=data.getData();String display="import-"+System.currentTimeMillis()+".wad";
-                try(android.database.Cursor names=getContentResolver().query(uri,new String[]{android.provider.OpenableColumns.DISPLAY_NAME},null,null,null)){if(names!=null && names.moveToFirst()){String supplied=names.getString(0);if(supplied!=null && !supplied.isEmpty())display=new java.io.File(supplied).getName();}}catch(RuntimeException ignored){}
-                if(!display.toLowerCase(java.util.Locale.ROOT).endsWith(".wad"))display+=".wad";final String filename=display;
-                new Thread(()->{String message;java.io.File file=new java.io.File(getCacheDir(),filename);
-                    try(java.io.InputStream in=getContentResolver().openInputStream(uri);java.io.OutputStream out=new java.io.FileOutputStream(file)){
-                        if(in==null)throw new java.io.IOException();byte[] bytes=new byte[32768];int n;long total=0;
-                        while((n=in.read(bytes))!=-1){total+=n;if(total>512L*1024*1024)throw new java.io.IOException("WAD exceeds 512 MB");out.write(bytes,0,n);}out.flush();message=GameNative.importWad(file.getAbsolutePath());
-                    }catch(Exception e){message="Could not import WAD: "+e.getMessage();}finally{file.delete();}
-                    final String notice=message;runOnUiThread(()->{if(!isDestroyed())Toast.makeText(this,notice,Toast.LENGTH_LONG).show();});
-                },"kalwer-wad-import").start();
-            }return;
+        if (request == IMPORT_WAD || request == IMPORT_KAR) {
+            if (result == RESULT_OK && data != null) {
+                boolean kar = request == IMPORT_KAR;
+                new Thread(() -> {
+                    String message = GamePackImport.run(this, data, kar);
+                    runOnUiThread(() -> {
+                        if (!isDestroyed() && !isFinishing()) {
+                            if (gamePopup == null) showLauncherNotice(message);
+                            else Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+                        }
+                    });
+                }, "kalwer-game-import").start();
+            }
+            return;
         }
         if(request==CAPTURE){
             if(result!=RESULT_OK || data==null){capturing=false;showKeyboard();return;}
@@ -852,6 +927,7 @@ public final class MainActivity extends Activity {
                 try{startForegroundService(service);}catch(RuntimeException e){backdropReceiver.captured(null);}
             },600);return;
         }
+        if (request != EXPORT_CONFIG && request != IMPORT_CONFIG) return;
         if(result!=RESULT_OK || data==null || data.getData()==null)return;
         try {
             if(request==EXPORT_CONFIG){try(java.io.OutputStream out=getContentResolver().openOutputStream(data.getData())){if(out==null)throw new java.io.IOException();out.write(Appearance.export(prefs).getBytes(java.nio.charset.StandardCharsets.UTF_8));}}

@@ -58,6 +58,7 @@
 #include <vector>
 #include "file_popup.hpp"
 #include "../dither_press.hpp"
+#include "../delayed_input_command.hpp"
 #include "categories.hpp"
 #include "fred.hpp"
 
@@ -84,13 +85,14 @@ constexpr float kRowPitch = 66.0f;
 constexpr int kVisibleResults = 8;
 constexpr int kSelectableResults = 5;
 constexpr UINT kHotkeyId = 1;
+constexpr UINT kCancelInputHotkey = 2;
 constexpr UINT kTimerId = 1;
 constexpr UINT kToggleMessage = WM_APP + 41;
 constexpr UINT kCommandChangedMessage = WM_APP + 42;
 constexpr UINT kCloseAdminPopupMessage = WM_APP + 45;
 constexpr wchar_t kAdminWindowTitle[] = L"Kalwer Administrator PTY";
 constexpr float kCloseDurationMs = 280.0f;
-constexpr wchar_t kKalwerVersion[] = L"0.13.11";
+constexpr wchar_t kKalwerVersion[] = L"0.13.12";
 constexpr wchar_t kLatestReleaseUrl[] =
     L"https://github.com/aridlin/kalwer/releases/latest";
 
@@ -2064,6 +2066,7 @@ kalwer::LatestWorker<DownloadCheck, DownloadCheck> download_worker([](DownloadCh
 });
 
 void show_launcher_notice(const char* text);
+void schedule_delayed_input(bool paste);
 
 void open_video_download(bool configure) {
     const auto input = utf8(window_text(state.edit));
@@ -2093,6 +2096,8 @@ void activate_selection(bool elevated = false) {
         const auto name = utf8(result.payload);
         if (name == kalwer::video_download::command || name == kalwer::video_download::server_command) {
             open_video_download(name == kalwer::video_download::server_command);
+        } else if (name == "/delaypress" || name == "/manualpaste") {
+            schedule_delayed_input(name == "/manualpaste");
         } else if(name=="/file"||name=="/memes"||name=="/binup"){
             auto input=window_text(state.edit);auto path=name=="/file"?trim_copy(input.substr(std::min<size_t>(5,input.size()))):L"";
             if(path.size()>1&&path.front()==L'"'&&path.back()==L'"')path=path.substr(1,path.size()-2);
@@ -2324,7 +2329,7 @@ float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
     float coverage = pixel_position.y < halftone_start ? 1.0 : dot;
     float reveal_front = closing != 0
         ? ease_out_cubic(opening) * (logical_size.y + 10.0)
-        : 88.0 + ease_out_cubic(opening) * (logical_size.y - 86.0);
+        : 172.0 + ease_out_cubic(opening) * (logical_size.y - 170.0);
     float reveal = closing == 0 && pixel_position.y < 88.0
         ? 1.0
         : 1.0 - smoothstep(reveal_front - 2.0, reveal_front + 2.0, pixel_position.y);
@@ -3641,7 +3646,7 @@ HRESULT render_frame() {
     float opening = 1.0f;
     if (state.opening) {
         const float elapsed = std::chrono::duration<float>(now - state.opened_at).count();
-        opening = std::clamp(elapsed / 0.72f, 0.0f, 1.0f);
+        opening = std::clamp(elapsed / 0.145f, 0.0f, 1.0f);
         if (opening >= 1.0f) state.opening = false;
     }
     if (state.closing) {
@@ -3868,7 +3873,7 @@ LRESULT CALLBACK top_card_proc(HWND window, UINT message, WPARAM wparam, LPARAM 
     return DefWindowProcW(window, message, wparam, lparam);
 }
 
-HWND create_top_card(const wchar_t* title, int width, int height, DWORD flags) {
+HWND create_top_card(const wchar_t* title, int width, int height, DWORD flags, HWND owner) {
     constexpr wchar_t name[] = L"Kalwer.TopCard";
     WNDCLASSW type{};
     type.lpfnWndProc = top_card_proc;
@@ -3886,22 +3891,190 @@ HWND create_top_card(const wchar_t* title, int width, int height, DWORD flags) {
     const int y = std::max(int(monitor.rcWork.top), int(launcher.top) + px(kSearchY - height - 4));
     return CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | flags, name, title,
         WS_POPUP, launcher.left + px(kSearchX), y, px(width), px(height),
-        state.window, nullptr, state.instance, nullptr);
+        owner, nullptr, state.instance, nullptr);
 }
 
 void show_launcher_notice(const char* text) {
     if (launcher_notice_window) DestroyWindow(launcher_notice_window);
     launcher_notice_text = wide(text);
     launcher_notice_window = create_top_card(L"Kalwer notification", 460, 42,
-                                             WS_EX_NOACTIVATE | WS_EX_TRANSPARENT);
+                                             WS_EX_NOACTIVATE | WS_EX_TRANSPARENT, nullptr);
     if (!launcher_notice_window) return;
     ShowWindow(launcher_notice_window, SW_SHOWNOACTIVATE);
     SetTimer(launcher_notice_window, 1, 5500, nullptr);
 }
 
+struct DelayedInput {
+    std::vector<INPUT> events;
+    std::chrono::steady_clock::time_point deadline;
+    std::string label;
+    int displayed_seconds = 0;
+} delayed_input;
+
+INPUT key_event(WORD key, WORD unit = 0) {
+    INPUT event{};
+    event.type = INPUT_KEYBOARD;
+    event.ki.wVk = key;
+    event.ki.wScan = unit;
+    if (unit) event.ki.dwFlags = KEYEVENTF_UNICODE;
+    else if ((MapVirtualKeyW(key, MAPVK_VK_TO_VSC_EX) & 0xFF00) == 0xE000)
+        event.ki.dwFlags = KEYEVENTF_EXTENDEDKEY;
+    return event;
+}
+
+void append_key(std::vector<INPUT>& events, WORD key, WORD unit = 0) {
+    auto event = key_event(key, unit);
+    events.push_back(event);
+    event.ki.dwFlags |= KEYEVENTF_KEYUP;
+    events.push_back(event);
+}
+
+std::vector<INPUT> clipboard_keystrokes() {
+    std::wstring text;
+    if (!OpenClipboard(state.window)) return {};
+    if (const auto handle = GetClipboardData(CF_UNICODETEXT)) {
+        if (const auto* data = static_cast<const wchar_t*>(GlobalLock(handle))) {
+            const size_t limit = std::min<size_t>(32769, GlobalSize(handle)/sizeof(*data));
+            const auto* end = std::find(data, data + limit, L'\0');
+            if (end != data + limit) text.assign(data, end);
+            GlobalUnlock(handle);
+        }
+    }
+    CloseClipboard();
+    std::vector<INPUT> events;
+    for (size_t i = 0; i < text.size(); ++i) {
+        const wchar_t c = text[i];
+        if (c == L'\r' && i + 1 < text.size() && text[i+1] == L'\n') continue;
+        if (c == L'\r' || c == L'\n') append_key(events, VK_RETURN);
+        else if (c == L'\t') append_key(events, VK_TAB);
+        else if (c >= L' ') append_key(events, 0, c);
+        else return {};
+    }
+    return events;
+}
+
+std::vector<INPUT> delayed_keystroke(std::string input) {
+    const auto character = wide(input);
+    for (auto& ch : input) if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
+    static constexpr struct { std::string_view name; WORD key; } keys[] = {
+        {"enter", VK_RETURN}, {"return", VK_RETURN}, {"tab", VK_TAB}, {"space", VK_SPACE},
+        {"backspace", VK_BACK}, {"left", VK_LEFT}, {"right", VK_RIGHT}, {"up", VK_UP},
+        {"down", VK_DOWN}, {"home", VK_HOME}, {"end", VK_END}, {"esc", VK_ESCAPE},
+        {"escape", VK_ESCAPE}, {"delete", VK_DELETE}, {"insert", VK_INSERT},
+        {"page_up", VK_PRIOR}, {"page_down", VK_NEXT}, {"ctrl", VK_LCONTROL},
+        {"shift", VK_LSHIFT}, {"alt", VK_LMENU}, {"super", VK_LWIN},
+    };
+    std::vector<INPUT> events;
+    for (const auto& key : keys) {
+        if (key.name == input) {
+            append_key(events, key.key);
+            return events;
+        }
+    }
+    if (input.size() == 6 && input.starts_with("mouse") && input[5] >= '1' && input[5] <= '5') {
+        constexpr DWORD flags[][2] = {
+            {MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP}, {MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP},
+            {MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP}, {MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP},
+            {MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP},
+        };
+        const int index = input[5] - '1';
+        for (const DWORD flag : flags[index]) {
+            INPUT event{};
+            event.type = INPUT_MOUSE;
+            event.mi.dwFlags = flag;
+            event.mi.mouseData = index < 3 ? 0 : (index == 3 ? XBUTTON1 : XBUTTON2);
+            events.push_back(event);
+        }
+        return events;
+    }
+    if (input.starts_with('f')) {
+        const int function = kalwer::delaypress::parse_seconds(input.substr(1));
+        if (function >= 1 && function <= 24 && input.back() >= '0' && input.back() <= '9') {
+            append_key(events, WORD(VK_F1 + function - 1));
+            return events;
+        }
+    }
+    if (character.size() != 1) return {};
+    const SHORT key = VkKeyScanW(character.front());
+    if (key == -1) {
+        append_key(events, 0, character.front());
+        return events;
+    }
+    const BYTE modifiers = HIBYTE(key);
+    constexpr WORD keys_by_bit[] = {VK_LSHIFT, VK_LCONTROL, VK_LMENU};
+    for (int bit = 0; bit < 3; ++bit)
+        if (modifiers & (1 << bit)) events.push_back(key_event(keys_by_bit[bit]));
+    append_key(events, LOBYTE(key));
+    for (int bit = 2; bit >= 0; --bit) {
+        if (modifiers & (1 << bit)) {
+            auto up = key_event(keys_by_bit[bit]);
+            up.ki.dwFlags |= KEYEVENTF_KEYUP;
+            events.push_back(up);
+        }
+    }
+    return events;
+}
+
+void cancel_delayed_input() {
+    if (delayed_input.events.empty()) return;
+    UnregisterHotKey(state.window, kCancelInputHotkey);
+    delayed_input = {};
+    if (launcher_notice_window) DestroyWindow(launcher_notice_window);
+}
+
+void poll_delayed_input() {
+    if (delayed_input.events.empty()) return;
+    const auto remaining = delayed_input.deadline - std::chrono::steady_clock::now();
+    if (remaining > std::chrono::steady_clock::duration::zero()) {
+        const int seconds = int(std::chrono::ceil<std::chrono::seconds>(remaining).count());
+        if (seconds != delayed_input.displayed_seconds) {
+            delayed_input.displayed_seconds = seconds;
+            const auto label = delayed_input.label + " in " + std::to_string(seconds) + "s  ·  Esc cancels";
+            show_launcher_notice(label.c_str());
+        }
+        return;
+    }
+    const auto foreground = GetForegroundWindow();
+    auto events = std::move(delayed_input.events);
+    UnregisterHotKey(state.window, kCancelInputHotkey);
+    delayed_input = {};
+    if (launcher_notice_window) DestroyWindow(launcher_notice_window);
+    if (!foreground || foreground == state.window || foreground == state.settings_window ||
+        foreground == startup_prompt_window) {
+        show_launcher_notice("Delayed input canceled. Focus another app before the timer ends.");
+    } else if (SendInput(static_cast<UINT>(events.size()), events.data(),
+                         sizeof(INPUT)) != events.size()) {
+        show_launcher_notice("Windows could not send the input to the focused app.");
+    }
+}
+
+void schedule_delayed_input(bool paste) {
+    const auto command = paste ? std::optional(kalwer::delaypress::Command{"Clipboard", 3})
+                               : kalwer::delaypress::parse_command(utf8(window_text(state.edit)));
+    if (!command) {
+        show_launcher_notice("Use /delaypress enter 20s or /delaypress mouse1 20s.");
+        return;
+    }
+    auto events = paste ? clipboard_keystrokes() : delayed_keystroke(command->input);
+    if (events.empty()) {
+        show_launcher_notice(paste ? "Clipboard needs compatible plain text (up to 32,768 characters)."
+                                   : "That key or mouse button is unavailable.");
+        return;
+    }
+    if (!delayed_input.events.empty()) cancel_delayed_input();
+    if (!RegisterHotKey(state.window, kCancelInputHotkey, MOD_NOREPEAT, VK_ESCAPE)) {
+        show_launcher_notice("Could not register Esc to cancel delayed input.");
+        return;
+    }
+    delayed_input = {std::move(events),
+        std::chrono::steady_clock::now() + std::chrono::seconds(command->seconds), command->input};
+    hide_launcher();
+    poll_delayed_input();
+}
+
 void show_startup_prompt() {
     if (startup_answered || startup_prompt_window || autostart_enabled() || !elevated_command.empty()) return;
-    startup_prompt_window = create_top_card(L"Kalwer startup", 330, 66, WS_EX_CONTROLPARENT);
+    startup_prompt_window = create_top_card(L"Kalwer startup", 330, 66, WS_EX_CONTROLPARENT, state.window);
     if (!startup_prompt_window) return;
     const int dpi = GetDpiForWindow(startup_prompt_window);
     const auto px = [dpi](int value) { return MulDiv(value, dpi, 96); };
@@ -4268,6 +4441,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
             }
             return 0;
         case WM_HOTKEY:
+            if (wparam == kCancelInputHotkey) { cancel_delayed_input(); return 0; }
             if (wparam == kHotkeyId) {
                 if (state.settings_window) { SetForegroundWindow(state.settings_window); return 0; }
                 if (state.popup_game) { SetForegroundWindow(state.window); return 0; }
@@ -4291,6 +4465,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
             else show_launcher();
             return 0;
         case WM_TIMER: {
+            poll_delayed_input();
             static auto backdrop_last=std::chrono::steady_clock::now();
             if(std::chrono::steady_clock::now()-backdrop_last>std::chrono::milliseconds(160)) {
                 int mode=detached_popup()?kalwer::appearance.popup_mode:kalwer::appearance.mode;
@@ -4316,7 +4491,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
                 if (state.popup_game) { state.popup_game.reset(); finish_hide_launcher(); position_and_resize(); return 0; }
                 position_and_resize(); hide_launcher();
             }
-            if (update_ready && !update_status.checking() && elevated_command.empty() && !state.visible && !state.popup_open && !state.settings_window && !multiline_window &&
+            if (update_ready && !update_status.checking() && delayed_input.events.empty() && elevated_command.empty() && !state.visible && !state.popup_open && !state.settings_window && !multiline_window &&
                 !FindWindowW(kWindowClass, kAdminWindowTitle) &&
                 std::none_of(state.jobs.begin(), state.jobs.end(), [](const auto& job) { return job->running.load(); })) {
                 update_ready = false;
@@ -4587,6 +4762,8 @@ auto p=state.popup_browser;auto path=p->preview?p->selected:p->visible.empty()?s
             return 0;
         }
         case WM_DESTROY:
+            cancel_delayed_input();
+            if (launcher_notice_window) DestroyWindow(launcher_notice_window);
             if(state.popup_browser)state.popup_browser->shutdown();
             if(state.popup_fred)state.popup_fred->focus(false);
             if(multiline_window) DestroyWindow(multiline_window);

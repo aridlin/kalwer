@@ -48,7 +48,21 @@ extern "C" JNIEXPORT void JNICALL Java_pl_aridlin_kalwer_GameNative_key(JNIEnv*,
 extern "C" JNIEXPORT void JNICALL Java_pl_aridlin_kalwer_GameNative_pointer(JNIEnv*,jclass,jfloat x,jfloat y,jint button){std::lock_guard lock(guard);if(game)game->pointer(x,y,button);}
 extern "C" JNIEXPORT jstring JNICALL Java_pl_aridlin_kalwer_GameNative_title(JNIEnv* env,jclass){std::lock_guard lock(guard);return env->NewStringUTF((game?game->title()+"  |  "+std::to_string(kalwer::wallet.balance)+" koins":"").c_str());}
 extern "C" JNIEXPORT jint JNICALL Java_pl_aridlin_kalwer_GameNative_kind(JNIEnv*,jclass){std::lock_guard lock(guard);return game?int(game->kind):-1;}
-extern "C" JNIEXPORT jstring JNICALL Java_pl_aridlin_kalwer_GameNative_importWad(JNIEnv* env,jclass,jstring path){std::lock_guard lock(guard);auto result=kalwer::koom::import_wad(kalwer::koom::utf8_path(text(env,path)));if(game && game->kind==kalwer::games::Kind::koom)game->reset();return env->NewStringUTF(result.c_str());}
+extern "C" JNIEXPORT jstring JNICALL Java_pl_aridlin_kalwer_GameNative_importWad(
+        JNIEnv* env, jclass, jstring path, jstring directory) {
+    std::lock_guard lock(guard);
+    const auto games = kalwer::koom::utf8_path(text(env, directory));
+    const auto result = kalwer::koom::import_wad(kalwer::koom::utf8_path(text(env, path)), games / "koom");
+    if (game && game->kind == kalwer::games::Kind::koom) game->reset();
+    return env->NewStringUTF(result.c_str());
+}
+extern "C" JNIEXPORT jstring JNICALL Java_pl_aridlin_kalwer_GameNative_importKar(
+        JNIEnv* env, jclass, jstring path, jstring directory) {
+    std::lock_guard lock(guard);
+    const auto games = kalwer::koom::utf8_path(text(env, directory));
+    const auto result = kalwer::games::kar_pixels::import_art(kalwer::koom::utf8_path(text(env, path)), games / "kar");
+    return env->NewStringUTF(result.c_str());
+}
 extern "C" JNIEXPORT jstring JNICALL Java_pl_aridlin_kalwer_GameNative_info(JNIEnv* env,jclass){std::lock_guard lock(guard);std::ostringstream out;out<<"{\"kind\":"<<(game?int(game->kind):-1)<<",\"focused\":"<<(game && game->focused?"true":"false")<<",\"elapsed\":"<<(game?game->elapsed:0)<<",\"balance\":"<<kalwer::wallet.balance<<",\"owned\":"<<kalwer::wallet.owned<<",\"frames\":";
  uint64_t frames=0;if(game && game->koom.session){std::lock_guard session_lock(game->koom.session->mutex);frames=game->koom.session->sequence;}out<<frames<<"}";return env->NewStringUTF(out.str().c_str());}
 extern "C" JNIEXPORT jboolean JNICALL Java_pl_aridlin_kalwer_GameNative_surface(JNIEnv* env,jclass,jobject bitmap,jfloatArray widths){

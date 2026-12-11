@@ -52,9 +52,9 @@ inline bool valid_wad(const std::filesystem::path& path,bool* iwad=nullptr) {
     if(iwad)*iwad=base;
     return true;
 }
-inline std::string import_wad(std::filesystem::path source) {
+inline std::string import_wad(const std::filesystem::path& source, const std::filesystem::path& destination = directory()) {
     if(!valid_wad(source))return "Not a valid IWAD/PWAD file.";
-    auto target=directory()/"wads"/source.filename();std::error_code ec;std::filesystem::create_directories(target.parent_path(),ec);
+    auto target=destination/"wads"/source.filename();std::error_code ec;std::filesystem::create_directories(target.parent_path(),ec);
     if(ec)return "Could not create the WAD directory.";
     if(std::filesystem::exists(target))return "A WAD with that name is already installed. Rename the source to import another copy.";
     std::filesystem::copy_file(source,target,std::filesystem::copy_options::none,ec);

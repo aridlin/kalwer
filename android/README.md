@@ -116,8 +116,12 @@ intent encoding, calculator/actions, and the translucent window theme.
 They also check row recycling and the halftone's actual alpha values, including
 that both the dots and their gaps remain translucent.
 
-Release builds are deliberately unsigned; configure your own release signing
-before distributing a production release. Keep the signing key outside Git.
+Public APKs are built with `./gradlew :app:assembleRelease`. For in-place
+upgrades, the release uses the dedicated Kalwer keystore, selected by
+`KALWER_ANDROID_KEYSTORE` or found at
+`~/.local/share/kalwer/android-signing/debug.keystore`. The APK is non-debuggable.
+Without a dedicated keystore, Gradle produces an unsigned release build.
+Keep the signing key outside Git.
 
 Halftone dot opacity follows the background opacity setting instead of being
 boosted to full opacity. Dots are capped at 95% opacity even for opaque panel

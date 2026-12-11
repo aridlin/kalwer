@@ -25,6 +25,7 @@ final class FilePopup extends Dialog {
   private final TextView title, message;
   private final GridView grid;
   private final EditText search;
+  private String initialFilter = "";
   private final ArrayList<Item> items = new ArrayList<>(), visible = new ArrayList<>();
   private final HashMap<Uri, String> labels = new HashMap<>();
   private final ArrayDeque<Uri> parents = new ArrayDeque<>();
@@ -239,13 +240,18 @@ final class FilePopup extends Dialog {
         Math.min(dp(600), activity.getResources().getDisplayMetrics().heightPixels - dp(48)));
     if (entering) LauncherMotion.enter(getWindow().getDecorView(), 14, 8, .988f, 0, 220);
   }
-  void open() {
+  void open(String filter) {
     show();
     String last = prefs.getString("file_default_tree", "");
     if (!last.isEmpty())
-      load(Uri.parse(last));
-    else
+      load(Uri.parse(last), filter);
+    else if (filter.isEmpty())
       pick(false);
+    else {
+      search.setText(filter);
+      initialFilter = filter;
+      pick(true);
+    }
   }
   static Intent picker(boolean folder) {
     Intent i = new Intent(folder ? Intent.ACTION_OPEN_DOCUMENT_TREE : Intent.ACTION_OPEN_DOCUMENT)
@@ -297,7 +303,8 @@ final class FilePopup extends Dialog {
           .apply();
       refreshBookmarks();
       parents.clear();
-      load(uri);
+      load(uri, initialFilter);
+      initialFilter = "";
     } else
       showFile(uri);
     return true;
@@ -336,7 +343,9 @@ final class FilePopup extends Dialog {
       bookmarks.addView(b, new LinearLayout.LayoutParams(-2, dp(44)));
     }
   }
-  private void load(Uri uri) {
+  private void load(Uri uri) { load(uri, ""); }
+
+  private void load(Uri uri, String initialQuery) {
     folder = uri;
     selected = null;
     preview = false;
@@ -345,8 +354,8 @@ final class FilePopup extends Dialog {
     message.setText("Loading…");
     int version = ++generation;
     items.clear();
-    filter("");
-    search.setText("");
+    search.setText(initialQuery);
+    filter(initialQuery);
     io.getQueue().clear();
     io.execute(() -> {
       ArrayList<Item> found = new ArrayList<>();

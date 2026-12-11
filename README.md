@@ -14,7 +14,8 @@ comes from the finished launcher below it.
 ## Features
 
 - Native Unicode lookup (`+200b`, `+zero`), emoticon search (`/wemote`), and SSH host search (`/wssh`).
-- Linux `/delaypress enter 20s` or `/delaypress 20s enter` sends Enter to the focused app 20 seconds after submission. Esc cancels at any point. The warning slides in three seconds before delivery. Use a single key from your keyboard layout, including function keys and punctuation. For a click at the pointer’s position when the timer expires, use e.g. `/delaypress mouse1 5s`. Mouse buttons are `mouse1` (left), `mouse2` (right), `mouse3` (middle), `mouse4` (back), and `mouse5` (forward). `/manualpaste` types clipboard text after three seconds. Esc cancels the countdown or stops typing. KDE Wayland uses the session shortcut service and write access to `/dev/uinput`. X11 uses XTest when available at build time. In `/config`, choose compact or wide, set the notification outline or icon, and optionally hide the launcher when it loses focus.
+- On Linux and Windows, `/delaypress enter 20s` sends a key to the focused app after a delay. Use `/delaypress mouse1 5s` to click at the pointer position. Mouse buttons 1 through 5 are left, right, middle, back and forward. `/manualpaste` types clipboard text after three seconds. Esc cancels the countdown. KDE Wayland uses the session shortcut service and `/dev/uinput`. X11 uses XTest. Windows uses ordinary foreground input and cannot send keys to a higher-privilege app.
+- `/categories` manages app groups on Linux, Windows and Android.
 - On first launch, Linux and Windows ask whether to start Kalwer at sign-in. Change the choice later in `/config`.
 - `/ytdownload [URL]` opens the private download picker on Linux, Windows and Android. Choose a resolution up to 1080p or select MP3. Defaults to the ProLiant at `https://prol.aridlin.pl/ytdownload/`. Change the endpoint with `/ytdownload-server <HTTPS URL>`. [Server setup](services/ytdownload/README.md)
 - Linux `/file [path]`: opens Downloads in Kalwer’s terminal popup with a thumbnail browser sorted by modification date (newest first; Downloads mixes files and folders), file previews, drag/copy attachments, and saved folder bookmarks. Enter opens a selection; Ctrl+C copies a selected file without opening it; Escape or × returns from preview. Typing searches filenames; Ctrl+F focuses search and Ctrl+L edits the path. Popup backgrounds use the configured opacity and cached halftone/dither transparency masks, keeping labels and thumbnails sharp. Tiles are built incrementally and visible thumbnails load with at most two concurrent jobs. Images and cached desktop thumbnails are shown; text previews show the first 64 KiB.
@@ -142,7 +143,9 @@ The native [Android port](android/README.md) opens as a fullscreen translucent
 launcher, ready for a side-button **Open app** binding. It searches installed apps,
 keeps favourites, calculates locally, and defaults to Google on Enter when no
 local results match. `>` provides phone actions in place of the desktop PTY.
-Build the installable APK with `cd android && ./gradlew :app:assembleDebug`.
+Android also supports `:` file search within a selected folder, `?` for web search,
+`*` for Notes, appearance presets, and WAD and Kar artwork imports through the
+Android document picker. See the [Android build instructions](android/README.md).
 
 ## Windows prototype
 

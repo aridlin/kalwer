@@ -93,9 +93,9 @@ constexpr int kQueryLimit = 512;
 constexpr int kOutputWidth = 320;
 constexpr int kOutputHeight = 378;
 #ifdef KALWER_LOCAL_BUILD
-constexpr const char* kKalwerVersion = "0.13.11+local.1";
+constexpr const char* kKalwerVersion = "0.13.12+local.1";
 #else
-constexpr const char* kKalwerVersion = "0.13.11";
+constexpr const char* kKalwerVersion = "0.13.12";
 #endif
 constexpr const char* kLatestReleaseUrl =
     "https://github.com/aridlin/kalwer/releases/latest";
@@ -117,6 +117,7 @@ struct Result {
 
 struct QueryContext {
     guint serial = 0;
+    bool default_query = false;
 };
 
 struct CommandJob {
@@ -138,6 +139,7 @@ struct State {
     bool syncing_input = false;
     GtkIconTheme* icon_theme = nullptr;
     std::vector<Result> results;
+    std::vector<Result> default_results;
     std::vector<std::string> favorite_keys;
     std::unordered_map<std::string, GdkPixbuf*> icons;
     int selection = 0;
@@ -1370,8 +1372,8 @@ bool initialize_gl() {
             float reveal_front = closing != 0
                                      ? ease_out_cubic(opening) *
                                            (logical_size.y + 10.0)
-                                     : 88.0 + ease_out_cubic(opening) *
-                                           (logical_size.y - 86.0);
+                                     : 198.0 + ease_out_cubic(opening) *
+                                           (logical_size.y - 196.0);
             float reveal = closing == 0 && point.y < 88.0
                                ? 1.0
                                : 1.0 - smoothstep(reveal_front - 2.0,
@@ -1417,18 +1419,10 @@ bool initialize_gl() {
     return true;
 }
 
-gboolean on_render(GtkGLArea* area, GdkGLContext*, gpointer) {
-    ensure_surfaces(GTK_WIDGET(area));
-    if (gtk_gl_area_get_error(area) || !initialize_gl()) return TRUE;
-
-    const int scale = std::max(1, gtk_widget_get_scale_factor(GTK_WIDGET(area)));
-    const int pixel_width = kWindowWidth * scale;
-    const int pixel_height = kWindowHeight * scale;
-    glViewport(0, 0, gtk_widget_get_allocated_width(GTK_WIDGET(area)) * scale,
-               gtk_widget_get_allocated_height(GTK_WIDGET(area)) * scale);
-    glClearColor(0, 0, 0, 0);
-    glClear(GL_COLOR_BUFFER_BIT);
-
+void upload_launcher_surface(GtkWidget* widget) {
+    ensure_surfaces(widget);
+    const int pixel_width = kWindowWidth * state.surface_scale;
+    const int pixel_height = kWindowHeight * state.surface_scale;
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, state.gl_texture);
     if (state.texture_dirty) {
@@ -1452,11 +1446,29 @@ gboolean on_render(GtkGLArea* area, GdkGLContext*, gpointer) {
         state.texture_dirty = false;
     }
 
-    auto backdrop=kalwer::live_backdrop.copy();
+}
+
+void warm_launcher_surface() {
+    auto* area = GTK_GL_AREA(state.canvas);
+    gtk_gl_area_make_current(area);
+    if (!gtk_gl_area_get_error(area) && initialize_gl())
+        upload_launcher_surface(state.canvas);
+    gdk_gl_context_clear_current();
+}
+
+gboolean on_render(GtkGLArea* area, GdkGLContext*, gpointer) {
+    if (gtk_gl_area_get_error(area) || !initialize_gl()) return TRUE;
+    upload_launcher_surface(GTK_WIDGET(area));
+    const int scale = state.surface_scale;
+    glViewport(0, 0, gtk_widget_get_allocated_width(GTK_WIDGET(area)) * scale,
+               gtk_widget_get_allocated_height(GTK_WIDGET(area)) * scale);
+    glClearColor(0, 0, 0, 0);
+    glClear(GL_COLOR_BUFFER_BIT);
+
     // Opening gets the GPU first; capture/compute starts after the reveal settles.
     bool backdrop_ready=!state.opening && !state.closing &&
         g_get_monotonic_time()-state.opened_us>=650000;
-    bool has_backdrop=backdrop_ready && state.dither.update(backdrop);
+    bool has_backdrop=backdrop_ready && state.dither.update(kalwer::live_backdrop.copy());
     glUseProgram(state.gl_program);glUniform1i(glGetUniformLocation(state.gl_program,"has_backdrop"),has_backdrop?1:0);
     if(has_backdrop){
         glActiveTexture(GL_TEXTURE1);glBindTexture(GL_TEXTURE_2D,state.dither.output);
@@ -1502,6 +1514,7 @@ void stop_query() {
     // assertion otherwise. If an async query is still owned here, cancelling it
     // directly is safe even if it raced to completion, and keeps rapid typing
     // off the warning/critical path.
+    ++state.query_serial;
     g_subprocess_force_exit(state.query_process);
     g_clear_object(&state.query_process);
 }
@@ -1600,14 +1613,24 @@ void query_finished(GObject* source, GAsyncResult* async_result, gpointer data) 
         state.query_pending = false;
         state.query_failed = !ok;
         if (ok) {
+            const auto selected = context->default_query && state.selection < int(state.results.size())
+                ? favorite_key(state.results[state.selection]) : std::string{};
             state.results = parse_results(output);
             apply_favorite_order(state.results);
-            state.selection = 0;
-            state.scroll_offset = 0;
-            state.selection_visual = 0.0;
-            state.scroll_visual = 0.0;
+            if (context->default_query) state.default_results = state.results;
+            const auto match = std::find_if(state.results.begin(), state.results.end(),
+                [&](const Result& row) { return !selected.empty() && favorite_key(row) == selected; });
+            state.selection = match == state.results.end() ? 0 : int(match - state.results.begin());
+            state.scroll_offset = std::clamp(state.scroll_offset, std::max(0, state.selection - kSelectableResults + 1),
+                                             state.selection);
+            state.selection_visual = state.selection;
+            state.scroll_visual = state.scroll_offset;
             invalidate_finished();
-            if (state.canvas) gtk_gl_area_queue_render(GTK_GL_AREA(state.canvas));
+            if (state.canvas && gtk_widget_get_mapped(state.canvas)) {
+                gtk_gl_area_queue_render(GTK_GL_AREA(state.canvas));
+            } else if (state.canvas && context->default_query) {
+                warm_launcher_surface();
+            }
         }
         if (state.query_process == G_SUBPROCESS(source)) {
             g_clear_object(&state.query_process);
@@ -1645,7 +1668,7 @@ gboolean run_query(gpointer) {
         gtk_gl_area_queue_render(GTK_GL_AREA(state.canvas));
         return G_SOURCE_REMOVE;
     }
-    auto* context = new QueryContext{state.query_serial};
+    auto* context = new QueryContext{state.query_serial, query.empty()};
     g_subprocess_communicate_utf8_async(state.query_process, nullptr, nullptr,
                                         query_finished, context);
     return G_SOURCE_REMOVE;
@@ -3478,6 +3501,7 @@ void activate_selection(bool elevated = false) {
         }
         else if (name == "/config-save") open_popup({"CONFIG",kalwer::appearance.save("preset.ini")?"Appearance preset saved.":"Could not save preset."});
         else if (name == "/config-load") { bool ok=kalwer::appearance.load("preset.ini");if(ok)save_settings();open_popup({"CONFIG",ok?"Preset restored. Reopen Kalwer to see it.":"No readable preset found."}); }
+        else if (name == "/categories") kalwer::categories::edit(GTK_WINDOW(state.window));
         else if (name == "/config") show_settings_window();
         else if (name == "/help") { auto help=kalwer::help(availability::enabled());help.body+="\nNOTES (Linux)\n";help.body+=kalwer::notes::help;open_popup(help); }
         else if (name == "/updates") { request_update_check(true); open_popup({"KALWER UPDATES", std::string("Running v") + kKalwerVersion + "\n\n" + update_status.get()}); state.output_updates = true; }
@@ -3595,6 +3619,7 @@ void toggle_favorite() {
     }
     save_favorites();
     apply_favorite_order(state.results);
+    apply_favorite_order(state.default_results);
     const auto selected = std::find_if(
         state.results.begin(), state.results.end(), [&](const Result& result) {
             return favorite_key(result) == key;
@@ -3646,7 +3671,7 @@ gboolean animation_tick(GtkWidget*, GdkFrameClock* clock, gpointer) {
 
     if (state.opening) {
         const double opening_ms = std::max(0.0, (now - state.opened_us) / 1000.0);
-        state.reveal_visual = std::min(1.0, opening_ms / 360.0);
+        state.reveal_visual = std::min(1.0, opening_ms / 145.0);
         if (state.reveal_visual >= 1.0) {
             state.opening = false;
         } else {
@@ -4159,6 +4184,7 @@ gboolean on_scroll(GtkWidget*, GdkEventScroll* event, gpointer) {
 }
 
 void show_popup() {
+    const int previous_banner_offset = update_banner.offset();
     update_banner.opened();
     gtk_widget_set_margin_top(state.entry, static_cast<int>(kSearchY) + update_banner.offset());
     clear_completion();
@@ -4167,10 +4193,12 @@ void show_popup() {
     const bool restore_recent = state.hidden_us > 0 && !previous_query.empty() &&
                                 now - state.hidden_us <=
                                     static_cast<gint64>(state.prompt_retention_ms * 1000.0);
+    const bool reset_results = !restore_recent && (!previous_query.empty() ||
+        state.selection != 0 || state.scroll_offset != 0 || state.query_failed);
     if (!restore_recent) {
         gtk_entry_set_text(GTK_ENTRY(state.entry), "");
-        state.results.clear();
-        state.query_pending = true;
+        state.results = state.default_results;
+        state.query_pending = state.results.empty();
         state.query_failed = false;
         state.selection = 0;
         state.scroll_offset = 0;
@@ -4183,7 +4211,7 @@ void show_popup() {
     state.reveal_visual = 0.0;
     state.opened_us = now;
     kalwer::live_backdrop.configure(false,0,0,1);
-    invalidate_surfaces();
+    if (reset_results || previous_banner_offset != update_banner.offset()) invalidate_finished();
     gtk_widget_show_all(state.window);
     if(state.inline_view){gtk_widget_hide(state.entry);style_inline_view(state.inline_view);resize_inline_input();gtk_widget_set_opacity(state.inline_scroll,0);}
     gtk_window_present(GTK_WINDOW(state.window));
@@ -4213,6 +4241,8 @@ void activate(GtkApplication* app, gpointer) {
     }
 
     state.app = app;
+    load_favorites();
+    load_settings();
     kalwer::live_backdrop.start();
     g_timeout_add(160,+[](gpointer)->gboolean {
         bool visible=(state.window && gtk_widget_get_visible(state.window)) || (state.output_window && gtk_widget_get_visible(state.output_window));
@@ -4361,6 +4391,11 @@ void activate(GtkApplication* app, gpointer) {
         gtk_widget_realize(state.window);
         gtk_widget_realize(state.canvas);
         gtk_widget_realize(state.entry);
+        schedule_query(1);
+        g_idle_add(+[](gpointer) -> gboolean {
+            if (state.canvas && !gtk_widget_get_mapped(state.canvas)) warm_launcher_surface();
+            return G_SOURCE_REMOVE;
+        }, nullptr);
     } else {
         show_popup();
     }
@@ -4417,8 +4452,6 @@ int main(int argc, char** argv) {
         if (const char* path = g_getenv("KALWER_SUDO_PROMPT")) return run_sudo_askpass(path, argv[1]);
     }
 
-    load_favorites();
-    load_settings();
     std::vector<char*> filtered_arguments;
     filtered_arguments.reserve(argc + 1);
     filtered_arguments.push_back(argv[0]);

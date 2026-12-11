@@ -15,7 +15,8 @@ final class GameNative {
     static native String title();
     static native int kind();
     static native String info();
-    static native String importWad(String path);
+    static native String importWad(String path, String directory);
+    static native String importKar(String path, String directory);
     static native boolean unlock();
     static native boolean surface(Bitmap atlas,float[] advances);
     static native void draw(int width,int height,double dt);
