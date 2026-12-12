@@ -92,7 +92,7 @@ constexpr UINT kCommandChangedMessage = WM_APP + 42;
 constexpr UINT kCloseAdminPopupMessage = WM_APP + 45;
 constexpr wchar_t kAdminWindowTitle[] = L"Kalwer Administrator PTY";
 constexpr float kCloseDurationMs = 280.0f;
-constexpr wchar_t kKalwerVersion[] = L"0.13.12";
+constexpr wchar_t kKalwerVersion[] = L"0.13.13";
 constexpr wchar_t kLatestReleaseUrl[] =
     L"https://github.com/aridlin/kalwer/releases/latest";
 
@@ -2054,7 +2054,7 @@ void open_notes_command(const std::wstring &input) {
 
 struct DownloadCheck {
     std::string endpoint;
-    std::wstring page;
+    std::string link;
     bool available = false;
 };
 
@@ -2082,7 +2082,7 @@ void open_video_download(bool configure) {
         return;
     }
     download_worker.submit({download_server,
-        wide(kalwer::video_download::page_url(download_server, argument))});
+        std::string(argument)});
 }
 
 void activate_selection(bool elevated = false) {
@@ -3257,6 +3257,29 @@ void draw_file_panel(float left, float top) {
     text(label, x + 6, y + 5, width - 8);
     p->hits.push_back({x, y, width, 30, std::move(action)});
   };
+  if (p->service == "video-download") {
+    button(L"Close", 0, 0, 70, [p] { p->close(); });
+    if (!p->busy) {
+      button(L"Set link…", 82, 0, 106, [p] { p->edit_video(); });
+      if (!p->video_link.empty())
+        button(L"Check again", 200, 0, 114, [p] { p->check_video(); });
+    }
+    text(p->video_link.empty() ? L"Paste a video link to get started." : wide(p->video_link),
+         0, 44);
+    text(wide(p->message), 0, 83);
+    text(wide(p->video_options.title), 0, 127);
+    if (p->busy) return;
+    if (p->video_options.audio)
+      button(L"Save MP3…", 0, 171, 130, [p] { p->save_video(0); });
+    int row = 0;
+    for (const int height : p->video_options.heights) {
+      const auto label = L"Save MP4 · " + std::to_wstring(height) + L"p";
+      button(label.c_str(), float(row % 2)*212, 215.f+float(row/2)*38, 200,
+             [p,height] { p->save_video(height); });
+      if (++row == 12) break;
+    }
+    return;
+  }
   button(L"Back", 0, 0, 58, [p] { p->back(); });
   button(L"Find", 64, 0, 58, [p] { p->change_query(); });
   if (p->incoming) {
@@ -3574,7 +3597,9 @@ void draw_command_popup() {
     const std::wstring status = state.popup_game ? std::to_wstring(kalwer::wallet.balance)+L" koins" : state.popup_browser||state.popup_fred?L"":state.popup_document ? L"TEXT" : state.popup_job->running.load() ? L"RUNNING" : L"EXIT " + std::to_wstring(state.popup_job->exit_code.load());
     draw_text(status, render.tiny_format.Get(), panel_left + 246, panel_top + 10,
               state.popup_game?panel_right-50:panel_left+315, panel_top + 30, color(0.46f, 0.82f, 0.57f));
-    if (!state.popup_game&&!state.popup_fred) draw_popup_button(L"COPY", PopupButton::copy,
+    if (!state.popup_game && !state.popup_fred &&
+        (!state.popup_browser || state.popup_browser->service != "video-download"))
+        draw_popup_button(L"COPY", PopupButton::copy,
                       panel_right - 142, panel_right - 92, panel_top + 6);
     if (elevated_command.empty() && state.popup_job) draw_popup_button(L"BG", PopupButton::background,
                       panel_right - 86, panel_right - 49, panel_top + 6);
@@ -4520,9 +4545,19 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
                 !state.popup_open && reply->value.endpoint == download_server) {
                 const auto& result = reply->value;
                 if (!result.available) show_launcher_notice(kalwer::video_download::unavailable);
-                else if (reinterpret_cast<INT_PTR>(ShellExecuteW(state.window, L"open",
-                         result.page.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) > 32) hide_launcher();
-                else show_launcher_notice("Could not open a browser for video downloads.");
+                else {
+                    open_popup({"Video download", ""});
+                    auto panel = std::make_shared<kalwer::winfiles::Panel>();
+                    panel->owner = state.window;
+                    panel->service = "video-download";
+                    panel->video_link = result.link;
+                    panel->video_server = result.endpoint;
+                    panel->close = [] { close_popup(false, false); };
+                    state.popup_browser = panel;
+                    state.opening = state.closing = false;
+                    position_and_resize();
+                    if (!result.link.empty()) panel->check_video();
+                }
             }
             if (state.icons_deferred) {
                 const auto idle = std::chrono::duration_cast<std::chrono::milliseconds>(

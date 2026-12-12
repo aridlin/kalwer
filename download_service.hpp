@@ -4,6 +4,10 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
+#include <cstdint>
+#include <filesystem>
+#include <stdexcept>
 
 namespace kalwer::video_download {
 
@@ -50,22 +54,46 @@ inline std::optional<std::string> endpoint(std::string_view url) {
     return std::string(url) + '/';
 }
 
-inline std::string page_url(std::string base, std::string_view link) {
-    if (link.empty()) return base;
-    base += "#url=";
+inline std::string encode(std::string_view link) {
+    std::string encoded;
     constexpr char hex[] = "0123456789ABCDEF";
     for (unsigned char byte : link) {
         if ((byte >= 'A' && byte <= 'Z') || (byte >= 'a' && byte <= 'z') ||
             (byte >= '0' && byte <= '9') || byte == '-' || byte == '.' ||
             byte == '_' || byte == '~') {
-            base += static_cast<char>(byte);
+            encoded += static_cast<char>(byte);
         } else {
-            base += '%';
-            base += hex[byte >> 4];
-            base += hex[byte & 15];
+            encoded += '%';
+            encoded += hex[byte >> 4];
+            encoded += hex[byte & 15];
         }
     }
-    return base;
+    return encoded;
 }
 
+struct Options {
+    std::string title;
+    std::vector<int> heights;
+    bool audio = false;
+};
+
+inline std::string parameters(const std::string& token, const std::string& url) {
+    return "token=" + encode(token) + "&url=" + encode(url);
+}
+
+inline std::string filename(std::string title, const std::string& kind) {
+    for (auto& c : title) {
+        if (static_cast<unsigned char>(c) < 32 || std::string_view("\\/:*?\"<>|").find(c) != std::string_view::npos)
+            c = '_';
+    }
+    const auto first = title.find_first_not_of(" .");
+    if (first == title.npos || title.size() > 160) title = "Video";
+    else title = title.substr(first, title.find_last_not_of(" .") - first + 1);
+    return title + "." + kind;
+}
+
+inline std::string progress(std::uint64_t bytes) {
+    return bytes < 1024 * 1024 ? std::to_string(bytes / 1024) + " KiB received"
+        : std::to_string(bytes / (1024 * 1024)) + " MiB received";
+}
 } // namespace kalwer::video_download

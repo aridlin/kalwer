@@ -819,6 +819,61 @@ inline gboolean key(GdkEventKey *e) {
   }
   return FALSE;
 }
+inline GtkCssProvider* apply_file_style(GtkWidget* host) {
+  auto css = gtk_css_provider_new();
+  gtk_css_provider_load_from_data(
+      css,
+      theme_css(
+          "#kalwer-file-content, #kalwer-file-content *, .kalwer-file-host, "
+          ".kalwer-file-host * "
+          "{-GtkWidget-window-dragging:false;} "
+          "#kalwer-file-content "
+          "{background:transparent;color:#cfe3d2;font-family:'JetBrainsMono "
+          "Nerd Font',monospace;font-size:10px;} "
+          "#kalwer-file-content label {color:#cfe3d2;} "
+          "#kalwer-file-content button,#kalwer-file-content entry "
+          "{background:#002215;color:#cfe3d2;border:1px solid "
+          "#315f43;border-radius:5px;box-shadow:none;min-height:24px;"
+          "padding:2px 7px;font-size:10px;} "
+          "#kalwer-file-content button {background-image:linear-gradient(to "
+          "bottom,#073321,#002215);border-color:#417756;box-shadow:inset 0 1px "
+          "rgba(158,232,180,0.08);transition:background-color 130ms "
+          "ease-out,border-color 130ms ease-out,box-shadow 130ms "
+          "ease-out,color 130ms ease-out;} "
+          "#kalwer-file-content button.file-icon {min-width:24px;padding:2px;} "
+          "#kalwer-file-content button.file-place {min-height:20px;padding:1px "
+          "7px;border-radius:10px;background-image:none;} "
+          "#kalwer-file-content button.current,#kalwer-file-content "
+          "button.saved {background-color:#0e4726;border-color:#9ee8b4;} "
+          "#kalwer-file-content button:hover "
+          "{background-image:none;background-color:#0e4726;border-color:#"
+          "9ee8b4;box-shadow:inset 0 0 0 1px rgba(158,232,180,0.12),0 0 4px "
+          "rgba(117,209,145,0.15);} "
+          "#kalwer-file-content button:active "
+          "{background-image:none;background-color:#1f6b3e;border-color:#"
+          "cfe3d2;box-shadow:inset 0 2px 3px "
+          "rgba(0,19,11,0.8);transition-duration:60ms;} "
+          "#kalwer-file-content button:focus {border-color:#cfe3d2;} "
+          "#kalwer-file-content entry:focus {border-color:#9ee8b4;} "
+          "#kalwer-file-content flowbox {background:transparent;} "
+          "#kalwer-file-content flowboxchild {padding:5px;border:1px "
+          "solid transparent;border-radius:5px;transition:background-color "
+          "120ms ease-out,border-color 120ms ease-out;} "
+          "#kalwer-file-content flowboxchild:selected "
+          "{background:#073c23;border-color:#75d191;} "
+          "#kalwer-file-content flowboxchild:hover {background:#082f1e;} "
+          "#kalwer-file-content textview text "
+          "{background:transparent;color:#cfe3d2;} #kalwer-file-content "
+          "entry selection {background:#256c43;} "
+          "#kalwer-file-content scrollbar slider "
+          "{background:#315f43;min-width:4px;min-height:20px;}")
+          .c_str(),
+      -1, nullptr);
+  gtk_style_context_add_provider_for_screen(
+      gtk_widget_get_screen(host), GTK_STYLE_PROVIDER(css),
+      GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+  return css;
+}
 inline GtkWidget *create(GtkWidget *host, std::string path,
                          std::function<void()> close,
                          bool start_listing = true) {
@@ -1026,59 +1081,7 @@ inline GtkWidget *create(GtkWidget *host, std::string path,
     g_strfreev(values);
   }
   g_key_file_unref(key);
-  auto css = gtk_css_provider_new();
-  gtk_css_provider_load_from_data(
-      css,
-      theme_css(
-          "#kalwer-file-content, #kalwer-file-content *, .kalwer-file-host, "
-          ".kalwer-file-host * "
-          "{-GtkWidget-window-dragging:false;} "
-          "#kalwer-file-content "
-          "{background:transparent;color:#cfe3d2;font-family:'JetBrainsMono "
-          "Nerd Font',monospace;font-size:10px;} "
-          "#kalwer-file-content label {color:#cfe3d2;} "
-          "#kalwer-file-content button,#kalwer-file-content entry "
-          "{background:#002215;color:#cfe3d2;border:1px solid "
-          "#315f43;border-radius:5px;box-shadow:none;min-height:24px;"
-          "padding:2px 7px;font-size:10px;} "
-          "#kalwer-file-content button {background-image:linear-gradient(to "
-          "bottom,#073321,#002215);border-color:#417756;box-shadow:inset 0 1px "
-          "rgba(158,232,180,0.08);transition:background-color 130ms "
-          "ease-out,border-color 130ms ease-out,box-shadow 130ms "
-          "ease-out,color 130ms ease-out;} "
-          "#kalwer-file-content button.file-icon {min-width:24px;padding:2px;} "
-          "#kalwer-file-content button.file-place {min-height:20px;padding:1px "
-          "7px;border-radius:10px;background-image:none;} "
-          "#kalwer-file-content button.current,#kalwer-file-content "
-          "button.saved {background-color:#0e4726;border-color:#9ee8b4;} "
-          "#kalwer-file-content button:hover "
-          "{background-image:none;background-color:#0e4726;border-color:#"
-          "9ee8b4;box-shadow:inset 0 0 0 1px rgba(158,232,180,0.12),0 0 4px "
-          "rgba(117,209,145,0.15);} "
-          "#kalwer-file-content button:active "
-          "{background-image:none;background-color:#1f6b3e;border-color:#"
-          "cfe3d2;box-shadow:inset 0 2px 3px "
-          "rgba(0,19,11,0.8);transition-duration:60ms;} "
-          "#kalwer-file-content button:focus {border-color:#cfe3d2;} "
-          "#kalwer-file-content entry:focus {border-color:#9ee8b4;} "
-          "#kalwer-file-content flowbox {background:transparent;} "
-          "#kalwer-file-content flowboxchild {padding:5px;border:1px "
-          "solid transparent;border-radius:5px;transition:background-color "
-          "120ms ease-out,border-color 120ms ease-out;} "
-          "#kalwer-file-content flowboxchild:selected "
-          "{background:#073c23;border-color:#75d191;} "
-          "#kalwer-file-content flowboxchild:hover {background:#082f1e;} "
-          "#kalwer-file-content textview text "
-          "{background:transparent;color:#cfe3d2;} #kalwer-file-content "
-          "entry selection {background:#256c43;} "
-          "#kalwer-file-content scrollbar slider "
-          "{background:#315f43;min-width:4px;min-height:20px;}")
-          .c_str(),
-      -1, nullptr);
-  gtk_style_context_add_provider_for_screen(
-      gtk_widget_get_screen(window), GTK_STYLE_PROVIDER(css),
-      GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
-  file_css = css;
+  file_css = apply_file_style(host);
   gtk_widget_show_all(root);
   if (!start_listing)
     return root;

@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""Private Kalwer download picker. Media only passes through pipes."""
-import base64
+"""Kalwer download picker. Media only passes through pipes."""
 import hmac
 import html
 import json
@@ -16,9 +15,10 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlsplit
 
+from limits import Access
+
 ROOT = Path(__file__).resolve().parent
 SLOTS = threading.BoundedSemaphore(2)
-FORM_TOKEN = secrets.token_urlsafe(32)
 MAX_HEIGHT = 1080
 STREAM_TIMEOUT = 3600
 MEDIA_DOMAINS = ("googlevideo.com", "youtube.com", "youtu.be", "twimg.com",
@@ -193,37 +193,40 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(payload)
 
-    def authorized(self):
-        supplied = self.headers.get("Authorization", "").encode("utf-8")
-        if hmac.compare_digest(supplied, self.server.authorization):
-            return True
-        self.close_connection = True
-        self.send_data(401, "text/plain; charset=utf-8", b"Sign in to download.",
-                       [("WWW-Authenticate", 'Basic realm="Kalwer video downloads", charset="UTF-8"'),
-                        ("Connection", "close")])
-        return False
-
     def do_GET(self):
         if self.path == "/health":
             self.send_data(200, "text/plain", b"kalwer-ytdownload-v1\n")
-        elif self.authorized():
-            asset = {
-                "/": ("index.html", "text/html; charset=utf-8"),
-                "/app.js": ("app.js", "text/javascript; charset=utf-8"),
-                "/style.css": ("style.css", "text/css; charset=utf-8"),
-            }.get(urlsplit(self.path).path)
-            if not asset:
-                return self.send_data(404, "text/plain", b"Not found.")
-            name, content_type = asset
-            body = (ROOT / name).read_bytes()
-            self.send_data(200, content_type, body.replace(b"{{FORM_TOKEN}}", FORM_TOKEN.encode())
-                           if name == "index.html" else body)
+            return
+        path = urlsplit(self.path).path
+        if path in ("/", "/session"):
+            access = self.server.access
+            visitor = access.browser(self.headers.get("Cookie"))
+            headers = ()
+            if not visitor:
+                visitor = secrets.token_hex(16)
+                headers = (("Set-Cookie", access.cookie(visitor)),)
+            token = access.digest("form", visitor)
+            if path == "/session":
+                self.send_data(200, "application/json", json.dumps({"token": token}).encode(), headers)
+            else:
+                body = (ROOT / "index.html").read_bytes()
+                self.send_data(200, "text/html; charset=utf-8",
+                               body.replace(b"{{FORM_TOKEN}}", token.encode()), headers)
+            return
+        asset = {
+            "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+            "/style.css": ("style.css", "text/css; charset=utf-8"),
+        }.get(path)
+        if not asset:
+            self.send_data(404, "text/plain", b"Not found.")
+            return
+        name, content_type = asset
+        self.send_data(200, content_type, (ROOT / name).read_bytes())
 
     def do_POST(self):
         self.close_connection = True
-        if not self.authorized():
-            return
         response = self.path == "/formats"
+        json_errors = response or self.headers.get("Accept") == "application/json"
         try:
             if self.path not in ("/formats", "/download"):
                 raise RequestError("Not found.", 404)
@@ -232,12 +235,22 @@ class Handler(BaseHTTPRequestHandler):
                 raise RequestError("Invalid request.")
             form = parse_qs(self.rfile.read(length).decode(), max_num_fields=6)
             value = lambda key: form.get(key, [""])[0]
-            if not hmac.compare_digest(value("token").encode(), FORM_TOKEN.encode()):
-                raise RequestError("Reload the download page and try again.", 403)
+            access = self.server.access
+            visitor = access.browser(self.headers.get("Cookie"))
+            if not visitor or not hmac.compare_digest(value("token").encode(), access.digest("form", visitor).encode()):
+                raise RequestError("Reload the download page and allow its cookie, then try again.", 403)
+            client = self.headers.get("X-Kalwer-Client-IP", self.client_address[0])
+            network = access.network(client, visitor)
             url = source_url(value("url").strip())
             if not SLOTS.acquire(blocking=False):
                 raise RequestError("The downloader is busy. Try again shortly.", 429)
             try:
+                wait = access.admit(self.path[1:], visitor, network)
+                if wait:
+                    minutes = (wait + 59) // 60
+                    self.error_page(429, f"Rate limit reached. Try again in about {minutes} min.",
+                                    json_errors, (("Retry-After", str(wait)),))
+                    return
                 info = inspect_media(url)
                 formats = formats_for(info)
                 title = info.get("title") or "Video"
@@ -246,6 +259,7 @@ class Handler(BaseHTTPRequestHandler):
                             "audio": any(fmt.get("acodec", "none") != "none" for fmt in formats)}
                     if not data["heights"] and not data["audio"]:
                         raise RequestError("No downloadable formats are available for this video.", 422)
+                    access.enroll(visitor, network)
                     self.send_data(200, "application/json", json.dumps(data).encode())
                 else:
                     kind, height = value("kind"), value("height")
@@ -260,18 +274,18 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, socket.timeout):
             pass
         except (ValueError, UnicodeError):
-            self.error_page(400, "Invalid request.", response)
+            self.error_page(400, "Invalid request.", json_errors)
         except RequestError as error:
-            self.error_page(error.status, str(error), response)
+            self.error_page(error.status, str(error), json_errors)
 
-    def error_page(self, status, message, as_json):
+    def error_page(self, status, message, as_json, headers=()):
         if as_json:
-            self.send_data(status, "application/json", json.dumps({"error": message}).encode())
+            self.send_data(status, "application/json", json.dumps({"error": message}).encode(), headers)
         else:
             body = (f'<!doctype html><meta charset="utf-8"><title>Video download</title>'
                     f'<link rel="stylesheet" href="style.css"><main><h1>Video download</h1>'
                     f'<p>{html.escape(message)}</p><a href="./">Back to downloader</a></main>')
-            self.send_data(status, "text/html; charset=utf-8", body.encode())
+            self.send_data(status, "text/html; charset=utf-8", body.encode(), headers)
 
     def stream(self, args, title, kind):
         sent = False
@@ -308,13 +322,12 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    password = Path(os.environ["YTDOWNLOAD_PASSWORD_FILE"]).read_text().strip()
-    if len(password) < 24:
-        raise SystemExit("A private download password of at least 24 characters is required.")
+    os.umask(0o077)
+    access = Access(os.environ["YTDOWNLOAD_STATE_DB"], os.environ.get("YTDOWNLOAD_SHARED_PROXY_IPS", "").split())
     address = os.environ.get("YTDOWNLOAD_BIND", "127.0.0.1")
     port = int(os.environ.get("YTDOWNLOAD_PORT", "8079"))
     with ThreadingHTTPServer((address, port), Handler) as server:
-        server.authorization = b"Basic " + base64.b64encode(f"kalwer:{password}".encode())
+        server.access = access
         server.serve_forever()
 
 

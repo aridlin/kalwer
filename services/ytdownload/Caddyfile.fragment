@@ -1,5 +1,8 @@
 # Import or insert inside the existing https://prol.aridlin.pl site block.
 redir /ytdownload /ytdownload/ 308
 handle_path /ytdownload/* {
-    reverse_proxy 127.0.0.1:8079
+    reverse_proxy 127.0.0.1:8079 {
+        header_up X-Kalwer-Client-IP {remote_host}
+        header_down Set-Cookie "Path=/;" "Path=/ytdownload/;"
+    }
 }

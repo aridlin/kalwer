@@ -1,4 +1,5 @@
 #include "service_popup_gtk.hpp"
+#include "download_popup_gtk.hpp"
 #include "file_browser_gtk.hpp"
 #include "release_selection.hpp"
 #include "multiline_gtk.hpp"
@@ -93,9 +94,9 @@ constexpr int kQueryLimit = 512;
 constexpr int kOutputWidth = 320;
 constexpr int kOutputHeight = 378;
 #ifdef KALWER_LOCAL_BUILD
-constexpr const char* kKalwerVersion = "0.13.12+local.1";
+constexpr const char* kKalwerVersion = "0.13.13+local.1";
 #else
-constexpr const char* kKalwerVersion = "0.13.12";
+constexpr const char* kKalwerVersion = "0.13.13";
 #endif
 constexpr const char* kLatestReleaseUrl =
     "https://github.com/aridlin/kalwer/releases/latest";
@@ -2322,7 +2323,7 @@ void continue_in_ghostty(GtkButton*, gpointer);
 
 void open_multiline_editor(bool terminal=false);
 gboolean on_output_key(GtkWidget*, GdkEventKey* event, gpointer) {
-    if(state.output_files && kalwer::files::key(event))return TRUE;
+    if(state.output_files && state.output_command != "/ytdownload" && kalwer::files::key(event))return TRUE;
     if(state.output_terminal && gtk_window_get_focus(GTK_WINDOW(state.output_window))==state.output_terminal && event->keyval==GDK_KEY_Return && (event->state&GDK_SHIFT_MASK)){open_multiline_editor(true);return TRUE;}
     if (event->keyval == GDK_KEY_Escape) {
         close_output_and_kalwer();
@@ -2487,7 +2488,8 @@ void open_popup(const kalwer::PopupDocument& document, const std::string& sessio
 
     state.output_window = gtk_application_window_new(state.app);
     // Retain the title for existing rules; placement is handled by the app.
-    gtk_window_set_title(GTK_WINDOW(state.output_window), "Kalwer Command Output");
+    gtk_window_set_title(GTK_WINDOW(state.output_window),
+                         command == "/ytdownload" ? "Kalwer Video Download" : "Kalwer Command Output");
     gtk_window_set_default_size(GTK_WINDOW(state.output_window), fred ? kalwer::fred_popup::width : files?480:kOutputWidth, fred ? kalwer::fred_popup::height : files?430:kOutputHeight);
     gtk_window_set_resizable(GTK_WINDOW(state.output_window), FALSE);
     gtk_window_set_decorated(GTK_WINDOW(state.output_window), FALSE);
@@ -2584,7 +2586,7 @@ void open_popup(const kalwer::PopupDocument& document, const std::string& sessio
     gtk_box_pack_start(GTK_BOX(state.output_content),header,FALSE,FALSE,0);
 
     if(files) {
-        auto browser=(document.title=="/memes"||document.title=="/binup")?kalwer::services::create(state.output_window,document.title=="/memes",[]{close_output_and_kalwer();}):kalwer::files::create(state.output_window,document.body,[]{close_output_and_kalwer();});
+        auto browser=document.title=="/ytdownload" ? kalwer::video_download::create(state.output_window,state.download_server,document.body,[]{close_output_and_kalwer();}) : (document.title=="/memes"||document.title=="/binup")?kalwer::services::create(state.output_window,document.title=="/memes",[]{close_output_and_kalwer();}):kalwer::files::create(state.output_window,document.body,[]{close_output_and_kalwer();});
         gtk_box_pack_start(GTK_BOX(state.output_content),browser,TRUE,TRUE,0);
     } else if (terminal) {
     state.output_terminal = vte_terminal_new();
@@ -2738,13 +2740,12 @@ void open_video_download(bool configure) {
             launcher_notice::show(kalwer::video_download::unavailable);
             return;
         }
-        GError* error = nullptr;
-        if (g_app_info_launch_default_for_uri(check.second.c_str(), nullptr, &error)) hide_kalwer();
-        else launcher_notice::show("Could not open a browser for video downloads.");
-        g_clear_error(&error);
+        open_popup({"/ytdownload", check.second}, {}, std::nullopt, false, true);
+        stop_query();
+        state.opening = state.closing = false;
     }, nullptr);
     g_task_set_task_data(task, new Check{state.download_server + "health",
-        kalwer::video_download::page_url(state.download_server, argument)},
+        std::string(argument)},
         +[](gpointer data) { delete static_cast<Check*>(data); });
     g_task_run_in_thread(task, +[](GTask* task, gpointer, gpointer data, GCancellable*) {
         bool available = false;

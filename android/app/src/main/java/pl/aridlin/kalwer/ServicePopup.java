@@ -80,6 +80,7 @@ final class ServicePopup extends Dialog {
   VideoView video;
   android.graphics.drawable.AnimatedImageDrawable animation;
   LinearLayout form;
+  VideoDownloadPane downloader;
   final Runnable debounced = () -> load(false);
   ServicePopup(Activity a, android.content.SharedPreferences p, boolean meme,
                Bitmap snapshot, Runnable closed) {
@@ -629,6 +630,10 @@ final class ServicePopup extends Dialog {
     activity.startActivityForResult(intent, PICK);
   }
   void result(int request, int result, Intent data) {
+    if (request == VideoDownloadPane.SAVE) {
+      if (downloader != null) downloader.result(result, data);
+      return;
+    }
     if (result != Activity.RESULT_OK || data == null)
       return;
     if (request == KEY) {

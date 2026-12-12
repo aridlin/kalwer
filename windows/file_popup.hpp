@@ -1,6 +1,7 @@
 #pragma once
 #include "media_player.hpp"
 #include "services.hpp"
+#include "../download_service.hpp"
 #include <deque>
 #include <functional>
 #include <gdiplus.h>
@@ -627,6 +628,10 @@ struct Panel : std::enable_shared_from_this<Panel> {
   bool incoming = false;
   std::vector<fs::path> shared_paths;
   std::atomic<bool> alive = true;
+  std::string video_server, video_link;
+  video_download::Options video_options;
+  std::atomic<std::uint64_t> video_bytes{0};
+  std::uint64_t displayed_video_bytes = 0;
   bool reload_requested = false;
   bool busy = false, preview = false, choosing = false, review = false,
        meme = false, preview_bin_text = false;
@@ -696,8 +701,109 @@ struct Panel : std::enable_shared_from_this<Panel> {
       CoUninitialize();
     }).detach();
   }
+  static std::string video_token(Http& h, const std::string& server) {
+    h.download_base = server;
+    const auto cache = data() / ("download-cookie-" + hash(server));
+    if (h.download_cookie.empty()) {
+      std::string cookie;
+      std::ifstream input(cache, std::ios::binary);
+      if (std::getline(input, cookie) &&
+          std::regex_match(cookie, std::regex(R"(kalwer_visitor=[a-f0-9]{32}\.[a-f0-9]{64})")))
+        h.download_cookie = wide(cookie);
+    }
+    const auto reply = Json::parse(h.request(server+"session"));
+    std::ofstream(cache, std::ios::binary | std::ios::trunc) << utf8(h.download_cookie);
+    const auto token = reply.value("token", std::string{});
+    if (token.size() != 64) throw std::runtime_error("Download server returned an invalid session.");
+    return token;
+  }
+
+  static constexpr auto video_headers = "Content-Type: application/x-www-form-urlencoded\r\nAccept: application/json\r\n";
+
+  void check_video() {
+    if (busy || video_link.empty()) return;
+    video_options = {};
+    video_bytes = 0;
+    run([server=video_server, link=video_link](Http& h) {
+      const auto token = video_token(h, server);
+      const auto reply = Json::parse(h.request(server+"formats", "POST",
+          video_download::parameters(token, link), video_headers));
+      video_download::Options result;
+      result.title = reply.value("title", std::string{});
+      result.audio = reply.value("audio", false);
+      for (const int height : reply.value("heights", std::vector<int>{}))
+        if (height > 0 && height <= 1080) result.heights.push_back(height);
+      return result;
+    }, [](Panel& p, video_download::Options result) { p.video_options = std::move(result); });
+    message = "Checking link…";
+  }
+
+  void edit_video() {
+    if (busy) return;
+    auto keep_alive = shared_from_this();
+    auto value = prompt(owner, L"Video link", wide(video_link));
+    if (!value || value->empty() || !alive) return;
+    video_link = utf8(*value);
+    check_video();
+  }
+
+  void save_video(int height) {
+    if (busy) return;
+    auto keep_alive = shared_from_this();
+    const std::string kind = height ? "mp4" : "mp3";
+    Microsoft::WRL::ComPtr<IFileSaveDialog> dialog;
+    if (FAILED(CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(dialog.GetAddressOf()))))
+      throw std::runtime_error("Could not open the save dialog.");
+    const COMDLG_FILTERSPEC filter{height ? L"MP4 video" : L"MP3 audio", height ? L"*.mp4" : L"*.mp3"};
+    dialog->SetFileTypes(1, &filter);
+    dialog->SetDefaultExtension(height ? L"mp4" : L"mp3");
+    dialog->SetFileName(wide(video_download::filename(video_options.title,kind)).c_str());
+    DWORD flags = 0;
+    if (SUCCEEDED(dialog->GetOptions(&flags)))
+      dialog->SetOptions(flags | FOS_FORCEFILESYSTEM | FOS_OVERWRITEPROMPT);
+    if (FAILED(dialog->Show(owner)) || !alive) return;
+    Microsoft::WRL::ComPtr<IShellItem> item;
+    PWSTR name = nullptr;
+    if (FAILED(dialog->GetResult(item.GetAddressOf())) ||
+        FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &name)))
+      throw std::runtime_error("Invalid download file path.");
+    fs::path target(name);
+    CoTaskMemFree(name);
+    video_bytes = 0;
+    run([this, server=video_server, link=video_link, target, kind, height](Http& h) {
+      const auto token = video_token(h, server);
+      GUID id{};
+      wchar_t suffix[40]{};
+      if (FAILED(CoCreateGuid(&id)) || !StringFromGUID2(id, suffix, 40))
+        throw std::runtime_error("Could not create the download file.");
+      const auto temporary = target.parent_path() / (std::wstring(L".kalwer-") + suffix + L".part");
+      try {
+        h.request(server+"download", "POST", video_download::parameters(token, link) +
+          "&kind=" + kind + "&height=" + (height ? std::to_string(height) : ""), video_headers,
+          {}, 8ULL*1024*1024*1024, {}, {}, temporary, &video_bytes,
+          height ? L"video/mp4" : L"audio/mpeg");
+        h.check();
+        if (!MoveFileExW(temporary.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+          throw std::runtime_error("Could not save the download.");
+      } catch (...) {
+        std::error_code ignored;
+        fs::remove(temporary, ignored);
+        throw;
+      }
+      return utf8(target.filename().wstring());
+    }, [](Panel& p, std::string name) { p.message = "Saved " + name; });
+    message = "Starting download…";
+  }
+
   bool poll() {
     bool changed = false;
+    const auto bytes = video_bytes.load();
+    if (displayed_video_bytes != bytes) {
+      displayed_video_bytes = bytes;
+      if (busy && bytes) message = video_download::progress(bytes);
+      changed = true;
+    }
     if (animation) {
       if (animation->data->limited && !gif_limited_reported) {
         gif_limited_reported = true;
@@ -1484,6 +1590,11 @@ struct Panel : std::enable_shared_from_this<Panel> {
   }
   bool keydown(UINT key, bool control) {
     try {
+      if (service == "video-download") {
+        if (key == VK_ESCAPE) close();
+        else if (!busy && (key == VK_RETURN || (control && key == 'L'))) edit_video();
+        return true;
+      }
       if (key == VK_ESCAPE) {
         if (preview || review || choosing)
           back();

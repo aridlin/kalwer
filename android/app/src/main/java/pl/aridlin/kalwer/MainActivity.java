@@ -214,16 +214,26 @@ public final class MainActivity extends Activity {
         if (checkingDownload) return;
         String saved = downloadEndpoint(prefs.getString("download_server", DEFAULT_DOWNLOAD_SERVER));
         String server = saved == null ? DEFAULT_DOWNLOAD_SERVER : saved;
-        Uri.Builder page = Uri.parse(server).buildUpon();
-        if (!link.isEmpty()) page.encodedFragment("url=" + Uri.encode(link));
-        Uri destination = page.build();
         checkingDownload = true;
         new Thread(() -> {
             boolean available = downloadServerReady(server);
             runOnUiThread(() -> {
                 checkingDownload = false;
                 if (isDestroyed() || isFinishing() || !hasWindowFocus()) return;
-                if (available) launch(new Intent(Intent.ACTION_VIEW, destination));
+                if (available) {
+                    if (servicePopup != null) servicePopup.dismiss();
+                    query.clearFocus();
+                    query.removeCallbacks(showIme);
+                    ((InputMethodManager)getSystemService(INPUT_METHOD_SERVICE))
+                            .hideSoftInputFromWindow(query.getWindowToken(), 0);
+                    root.setVisibility(View.INVISIBLE);
+                    servicePopup = new ServicePopup(this, prefs, false, popupSnapshot, () -> {
+                        servicePopup = null;
+                        root.setVisibility(View.VISIBLE);
+                        showKeyboard();
+                    });
+                    servicePopup.downloader = new VideoDownloadPane(servicePopup, server, link);
+                }
                 else showLauncherNotice(DOWNLOAD_UNAVAILABLE);
             });
         }, "Kalwer download check").start();
@@ -900,7 +910,7 @@ public final class MainActivity extends Activity {
     }
     @Override protected void onActivityResult(int request,int result,Intent data){
         super.onActivityResult(request,result,data);
-        if(request==ServicePopup.PICK||request==ServicePopup.KEY){if(servicePopup!=null)servicePopup.result(request,result,data);return;}
+        if(request==ServicePopup.PICK||request==ServicePopup.KEY||request==VideoDownloadPane.SAVE){if(servicePopup!=null)servicePopup.result(request,result,data);return;}
         if(request==FilePopup.PICK_FILE || request==FilePopup.PICK_FOLDER){if(filePopup==null)openFiles(false);filePopup.result(request,result,data);return;}
         if (request == IMPORT_WAD || request == IMPORT_KAR) {
             if (result == RESULT_OK && data != null) {

@@ -125,6 +125,8 @@ struct Http {
   std::mutex mutex;
   HINTERNET active = nullptr;
   std::map<std::wstring, std::wstring> cookies;
+  std::string download_base;
+  std::wstring download_cookie;
   Http() {
     session = WinHttpOpen(L"Kalwer", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                           nullptr, nullptr, 0);
@@ -154,31 +156,34 @@ struct Http {
           const std::string &body = {}, const std::string &headers = {},
           const fs::path &file = {}, std::uint64_t limit = 2 * 1024 * 1024,
           const std::string &prefix = {}, const std::string &suffix = {},
-          const fs::path &destination = {}) {
+          const fs::path &destination = {},
+          std::atomic<std::uint64_t> *progress = nullptr,
+          const wchar_t *expected_type = nullptr) {
     check();
     auto url = wide(address);
     URL_COMPONENTS parts{};
     parts.dwStructSize = sizeof(parts);
     parts.dwHostNameLength = parts.dwUrlPathLength = parts.dwExtraInfoLength =
         DWORD(-1);
+    const bool native_download = !download_base.empty() && address.starts_with(download_base);
     if (!WinHttpCrackUrl(url.c_str(), 0, 0, &parts) ||
-        parts.nScheme != INTERNET_SCHEME_HTTPS || parts.nPort != 443 ||
+        (!native_download && (parts.nScheme != INTERNET_SCHEME_HTTPS || parts.nPort != 443)) ||
         parts.dwUserNameLength || parts.dwPasswordLength)
       throw std::runtime_error("Invalid service address.");
     std::wstring host(parts.lpszHostName, parts.dwHostNameLength),
         path(parts.lpszUrlPath, parts.dwUrlPathLength);
     if (parts.dwExtraInfoLength)
       path.append(parts.lpszExtraInfo, parts.dwExtraInfoLength);
-    if (host != L"memes.aridlin.pl" && host != L"bin.aridlin.pl" &&
+    if (!native_download && host != L"memes.aridlin.pl" && host != L"bin.aridlin.pl" &&
         host != L"notes.aridlin.pl")
       throw std::runtime_error("Invalid service host.");
-    auto connection = WinHttpConnect(session, host.c_str(), 443, 0);
+    auto connection = WinHttpConnect(session, host.c_str(), parts.nPort, 0);
     if (!connection)
       throw std::runtime_error("Connection failed.");
     auto verb = wide(method);
     auto request = WinHttpOpenRequest(
         connection, verb.c_str(), path.c_str(), nullptr, nullptr,
-        WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+        WINHTTP_DEFAULT_ACCEPT_TYPES, parts.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0);
     if (!request) {
       WinHttpCloseHandle(connection);
       throw std::runtime_error("Request failed.");
@@ -203,8 +208,9 @@ struct Http {
       WinHttpSetOption(request, WINHTTP_OPTION_REDIRECT_POLICY, &policy,
                        sizeof(policy));
       auto hs = wide(headers);
-      if (!cookies[host].empty())
-        hs += L"Cookie: " + cookies[host] + L"\r\n";
+      auto &saved_cookie = native_download ? download_cookie : cookies[host];
+      if (!saved_cookie.empty())
+        hs += L"Cookie: " + saved_cookie + L"\r\n";
       std::uint64_t size =
           file.empty() ? body.size()
                        : fs::file_size(file) + prefix.size() + suffix.size();
@@ -254,11 +260,18 @@ struct Http {
       if (WinHttpQueryHeaders(request, WINHTTP_QUERY_SET_COOKIE, nullptr,
                               cookie, &n, nullptr)) {
         std::wstring value(cookie);
-        cookies[host] = value.substr(0, value.find(L';'));
+        saved_cookie = value.substr(0, value.find(L';'));
       }
       std::string result;
       std::ofstream output;
       if (!destination.empty() && status >= 200 && status < 300) {
+        if (expected_type) {
+          wchar_t actual[128]{};
+          DWORD size = sizeof(actual);
+          if (!WinHttpQueryHeaders(request, WINHTTP_QUERY_CONTENT_TYPE, nullptr, actual, &size, nullptr) ||
+              std::wstring_view(actual) != expected_type)
+            throw std::runtime_error("Download server returned unexpected data.");
+        }
         output.open(destination, std::ios::binary | std::ios::trunc);
         if (!output)
           throw std::runtime_error("Cannot save download.");
@@ -277,6 +290,7 @@ struct Http {
           throw std::runtime_error("Response is too large.");
         if (output.is_open()) {
           output.write(buffer.data(), got);
+          if (progress) progress->store(received);
           if (!output)
             throw std::runtime_error("Cannot save download.");
         } else
@@ -291,6 +305,10 @@ struct Http {
         } catch (...) {
         }
         throw std::runtime_error(message);
+      }
+      if (output.is_open()) {
+        output.close();
+        if (!output || !received) throw std::runtime_error("Download could not be saved.");
       }
       cleanup();
       return result;

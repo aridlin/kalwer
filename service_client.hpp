@@ -1,5 +1,6 @@
 #pragma once
 #include <curl/curl.h>
+#include <atomic>
 #include <filesystem>
 #include <fstream>
 #include <gio/gio.h>
@@ -72,9 +73,17 @@ inline std::string safe_media(const std::string &base,
 struct Http {
   CURL *curl;
   GCancellable *cancel = nullptr;
+  std::string cookie_file;
+  struct Stream {
+    std::ostream &output;
+    std::atomic<std::uint64_t> &received;
+    const char *content_type;
+  };
   struct Buffer {
     std::string value;
     size_t limit;
+    CURL *request;
+    Stream *stream;
   };
   Http() {
     static std::once_flag once;
@@ -88,10 +97,13 @@ struct Http {
   std::string request(const std::string &url, const std::string &method = "GET",
                       const std::string &body = {},
                       const std::vector<std::string> &headers = {},
-                      curl_mime *mime = nullptr, long timeout_seconds = 300) {
+                      curl_mime *mime = nullptr, long timeout_seconds = 300,
+                      Stream *stream = nullptr) {
     curl_easy_reset(curl);
-    Buffer buffer{{}, 2 * 1024 * 1024};
-    curl_easy_setopt(curl, CURLOPT_COOKIEFILE, "");
+    Buffer buffer{{}, 2 * 1024 * 1024, curl, stream};
+    curl_easy_setopt(curl, CURLOPT_COOKIEFILE, cookie_file.c_str());
+    if (!cookie_file.empty())
+      curl_easy_setopt(curl, CURLOPT_COOKIEJAR, cookie_file.c_str());
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "Kalwer");
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 8L);
@@ -112,6 +124,21 @@ struct Http {
         +[](char *bytes, size_t size, size_t count, void *p) -> size_t {
           auto b = static_cast<Buffer *>(p);
           auto n = size * count;
+          if (b->stream) {
+            long status = 0;
+            curl_easy_getinfo(b->request, CURLINFO_RESPONSE_CODE, &status);
+            if (status == 200) {
+              char *type = nullptr;
+              curl_easy_getinfo(b->request, CURLINFO_CONTENT_TYPE, &type);
+              if (!type || std::string_view(type) != b->stream->content_type)
+                return 0;
+              b->stream->output.write(bytes, n);
+              if (!b->stream->output)
+                return 0;
+              b->stream->received.fetch_add(n);
+              return n;
+            }
+          }
           if (n > b->limit - b->value.size())
             return 0;
           b->value.append(bytes, n);

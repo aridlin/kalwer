@@ -10,11 +10,32 @@ This service reuses the locally installed MeTube container image for yt-dlp, FFm
    ./deploy.sh
    ```
 
-   It inspects the existing `metube` container for its image and checks yt-dlp, Deno, the YouTube challenge scripts and the FFmpeg encoders before starting the separate `kalwer-ytdownload` container. Set `METUBE_CONTAINER` if the installation uses a different container name. Set `YTDOWNLOAD_HOST_PORT` to change the default loopback port `8079`. The username is `kalwer`. The generated password lives in `.password` alongside the deploy script and is reused across deployments.
+   The script checks the installed MeTube image for its extractor and encoders. Set
+   `METUBE_CONTAINER` or `YTDOWNLOAD_HOST_PORT` to override the defaults. The default
+   loopback port is 8079. Keep the SQLite database under `state/` when replacing
+   the service files. Set `YTDOWNLOAD_STATE_DIR` to use a separate persistent directory.
 
-2. Add the included `Caddyfile.fragment` to the existing `https://prol.aridlin.pl` Caddy site block and validate the resulting configuration before reloading. The default route is `https://prol.aridlin.pl/ytdownload/`. The health route returns `kalwer-ytdownload-v1`; the picker and downloads require Basic authentication. If the proxy itself runs in Docker, arrange access to the host loopback through the existing proxy topology. Keep Basic authentication headers flowing to the service, disable response buffering and disk caching, and preserve streaming timeouts of at least one minute. Use the site root or strip the configured URL prefix before forwarding. Confirm the route is reachable from each Kalwer device. For a desktop-only smoke test an SSH loopback tunnel can be used in place of HTTPS.
+2. Add `Caddyfile.fragment` to the existing HTTPS site block. Validate the
+   configuration before reloading. The proxy must overwrite the client address
+   header itself. Firewall or bind the backend so that it cannot be reached
+   directly by public clients. If an ingress relay hides visitors’ individual addresses, set
+   `YTDOWNLOAD_SHARED_PROXY_IPS` to the space-separated addresses of those relays.
+   These visitors use the cookie and global quotas. The health path returns `kalwer-ytdownload-v1`.
 
-3. Open `/ytdownload [URL]` in Kalwer. If a custom route is needed, set it per device with `/ytdownload-server <HTTPS URL>`. Open the picker and sign in when the browser prompts. Entering a URL in the command prefills the download picker.
+3. Open `/ytdownload [URL]` in Kalwer. Pasting a link into the command prefills the
+   picker. Kalwer opens the same service through its native popup and saves the file locally.
+   The browser picker is available directly. Visitors use either interface without an account. A signed browser cookie preserves
+   the visitor ID. The first 20 browser IDs whose format check succeeds keep higher quotas.
+   Direct connections also limit this offer to one browser per network.
+
+| Rolling hour | Regular visitor | First 20 | All visitors combined |
+| --- | ---: | ---: | ---: |
+| Downloads | 4 | 40 | 80 |
+| Format checks | 20 | 120 | 240 |
+
+Direct connections also have a shared network quota to limit repeated cookie
+resets. SQLite stores the signing key, founding browser IDs, pseudonymous
+network keys and quota timestamps. It stores no submitted URLs or media files.
 
 4. Verify a public YouTube video at 1080p with sound, YouTube MP3, an ordinary X video post and a Twitch clip from the browser. Confirm playback from the file actually saved on the client and confirm the existing MeTube queue and library are untouched.
 
