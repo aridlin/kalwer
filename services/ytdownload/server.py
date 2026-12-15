@@ -115,6 +115,13 @@ def ff_input(fmt):
     headers = "".join(f"{key}: {value}\r\n" for key, value in (fmt.get("http_headers") or {}).items()
                       if key.lower() in approved and "\r" not in value and "\n" not in value)
     args = ["-rw_timeout", "15000000", "-protocol_whitelist", "https,tls,tcp,crypto"]
+    host = urlsplit(fmt["url"]).hostname or ""
+    if host.endswith(".googlevideo.com") and fmt.get("protocol") == "https":
+        # Large unbounded reads can stall after the first few MB.
+        args += ["-request_size", "8388608", "-multiple_requests", "1",
+                 "-reconnect", "1", "-reconnect_on_network_error", "1",
+                 "-reconnect_on_http_error", "5xx", "-reconnect_delay_max", "4",
+                 "-reconnect_max_retries", "3"]
     if headers:
         args += ["-headers", headers]
     return args + ["-i", fmt["url"]]
@@ -169,7 +176,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def setup(self):
         super().setup()
-        self.connection.settimeout(20)
+        self.connection.settimeout(90)
 
     def log_message(self, _format, *args):
         # Do not log requested links, credentials, or media filenames.
@@ -268,7 +275,21 @@ class Handler(BaseHTTPRequestHandler):
                     selected = int(height) if kind == "mp4" else 0
                     if selected > MAX_HEIGHT:
                         raise RequestError("Choose a resolution up to 1080p.")
-                    self.stream(ffmpeg_args(formats, kind, selected), title, kind)
+                    args = ffmpeg_args(formats, kind, selected)
+                    try:
+                        self.stream(args, title, kind, info.get("duration"))
+                    except RequestError as error:
+                        # Some muxed YouTube renditions fail before the first byte.
+                        # Only retry before headers, with independent tracks at the same height.
+                        if error.status != 502 or kind != "mp4" or not choose_audio(formats):
+                            raise
+                        split = [f for f in formats if f["acodec"] == "none" or f["vcodec"] == "none"]
+                        if selected not in resolutions(split):
+                            raise
+                        fallback = ffmpeg_args(split, kind, selected)
+                        if fallback == args:
+                            raise
+                        self.stream(fallback, title, kind, info.get("duration"))
             finally:
                 SLOTS.release()
         except (BrokenPipeError, ConnectionResetError, socket.timeout):
@@ -287,24 +308,47 @@ class Handler(BaseHTTPRequestHandler):
                     f'<p>{html.escape(message)}</p><a href="./">Back to downloader</a></main>')
             self.send_data(status, "text/html; charset=utf-8", body.encode(), headers)
 
-    def stream(self, args, title, kind):
+    def stream(self, args, title, kind, duration=None):
+        verified = self.headers.get("X-Kalwer-Completion") == "size-v1"
+        total = 0
+        # Progress shares stderr with no logs so source URLs stay private.
+        args = [args[0], "-xerror", "-progress", "pipe:2", *args[1:]]
+        args[args.index("-loglevel") + 1] = "quiet"
+        elapsed = 0
+        pending = b""
         sent = False
         deadline = time.monotonic() + STREAM_TIMEOUT
         try:
-            process = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            process = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         except OSError as exc:
             raise RequestError("Video conversion is unavailable.", 503) from exc
         with process, selectors.DefaultSelector() as selector:
             try:
                 selector.register(process.stdout, selectors.EVENT_READ)
-                while time.monotonic() < deadline and selector.select(min(25, max(0, deadline - time.monotonic()))):
-                    chunk = os.read(process.stdout.fileno(), 65536)
+                selector.register(process.stderr, selectors.EVENT_READ)
+                last_data = time.monotonic()
+                while selector.get_map() and time.monotonic() < min(deadline, last_data + 90):
+                    events = selector.select(2)
+                    if not events:
+                        continue
+                    stream = events[0][0].fileobj
+                    chunk = os.read(stream.fileno(), 65536)
                     if not chunk:
-                        if process.wait(timeout=2) == 0 and sent:
-                            self.wfile.write(b"0\r\n\r\n")
-                        break
+                        selector.unregister(stream)
+                        continue
+                    if stream is process.stderr:
+                        lines = (pending + chunk).split(b"\n")
+                        pending = lines.pop()
+                        for line in lines:
+                            if line.startswith(b"out_time_us=") and line[12:].isdigit():
+                                elapsed = int(line[12:]) / 1_000_000
+                        continue
+                    last_data = time.monotonic()
+                    total += len(chunk)
                     if not sent:
                         self.start_response(200, "video/mp4" if kind == "mp4" else "audio/mpeg")
+                        if verified:
+                            self.send_header("X-Kalwer-Completion", "size-v1")
                         self.send_header("Transfer-Encoding", "chunked")
                         self.send_header("Connection", "close")
                         self.send_header("Content-Disposition", attachment(title, kind))
@@ -312,6 +356,11 @@ class Handler(BaseHTTPRequestHandler):
                         self.end_headers()
                         sent = True
                     self.wfile.write(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n")
+                complete = not duration or elapsed >= duration - min(3, duration * 0.05)
+                if sent and not selector.get_map() and process.wait(timeout=2) == 0 and complete:
+                    if verified:
+                        self.wfile.write(b"8\r\n" + total.to_bytes(8, "big") + b"\r\n")
+                    self.wfile.write(b"0\r\n\r\n")
             except subprocess.TimeoutExpired:
                 pass
             finally:

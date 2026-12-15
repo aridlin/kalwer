@@ -156,6 +156,13 @@ final class ServiceApi {
   }
   File download(Context context, String address, String name, long max)
       throws Exception {
+    return download(context, address, name, max, -1);
+  }
+  File download(Context context, String address, String name, long max, long expected)
+      throws Exception {
+    check();
+    if (expected > max)
+      throw new IOException("File is too large.");
     String safe = name.replaceAll("[^a-zA-Z0-9._-]", "_");
     if (safe.length() > 100)
       safe = safe.substring(safe.length() - 100);
@@ -163,39 +170,89 @@ final class ServiceApi {
       safe = "file";
     File dir = new File(context.getCacheDir(), "service-media");
     dir.mkdirs();
+    // Never reuse entries written before download length checks were added.
     String hash = hex(MessageDigest.getInstance("SHA-256").digest(
-        address.getBytes(StandardCharsets.UTF_8)));
+        ("verified-v1:" + address).getBytes(StandardCharsets.UTF_8)));
     File target = new File(dir, hash + "-" + safe);
-    if (target.isFile())
+    if (target.isFile() && target.length() > 0 && target.length() <= max &&
+        (expected < 0 || target.length() == expected))
       return target;
     File temp = File.createTempFile("download-", ".part", dir);
-    HttpURLConnection c = connect(address, "GET");
     try {
-      if (c.getResponseCode() != 200)
-        throw new IOException("Download failed.");
-      if (c.getContentLengthLong() > max)
-        throw new IOException("File is too large.");
-      try (InputStream in = c.getInputStream();
-           OutputStream out = new FileOutputStream(temp)) {
-        byte[] data = new byte[32768];
-        int n;
-        long total = 0;
-        while ((n = in.read(data)) != -1) {
-          check();
-          total += n;
-          if (total > max)
+      for (int attempt = 0; ; attempt++) {
+        check();
+        HttpURLConnection c = connect(address, "GET");
+        try {
+          prepareDownload(c);
+          int status = downloadStatus(c);
+          if (status != 200)
+            throw new IOException("Download failed (" + status + ").");
+          long length = c.getContentLengthLong();
+          if (length > max)
             throw new IOException("File is too large.");
-          out.write(data, 0, n);
+          if (expected >= 0 && length >= 0 && expected != length)
+            throw new EOFException("Incomplete download. Try again.");
+          try (InputStream in = c.getInputStream();
+               OutputStream out = new FileOutputStream(temp)) {
+            copyDownload(in, out, expected >= 0 ? expected : length, max, null);
+          }
+          break;
+        } catch (EOFException | SocketException | SocketTimeoutException | ProtocolException interrupted) {
+          if (attempt >= 2) throw interrupted;
+          check();
+          Thread.sleep(400L << attempt);
+        } finally {
+          c.disconnect();
+          active = null;
         }
       }
+      check();
       if (!temp.renameTo(target))
         throw new IOException("Could not save download.");
       return target;
     } finally {
       temp.delete();
-      c.disconnect();
-      active = null;
     }
+  }
+
+  static int downloadStatus(HttpURLConnection c) throws IOException {
+    int status;
+    try {
+      status = c.getResponseCode();
+    } catch (IOException failure) {
+      // Android wraps a disconnect before the response headers in IOException.
+      if (failure.getCause() instanceof EOFException eof) throw eof;
+      throw failure;
+    }
+    if (status == 502 || status == 504)
+      throw new SocketException("Download interrupted (" + status + "). Try again.");
+    return status;
+  }
+
+  static void prepareDownload(HttpURLConnection c) {
+    c.setUseCaches(false);
+    c.setReadTimeout(120000);
+    c.setRequestProperty("Accept-Encoding", "identity");
+  }
+
+  long copyDownload(InputStream in, OutputStream out, long expected, long max,
+                    java.util.function.LongConsumer progress) throws IOException {
+    byte[] data = new byte[65536];
+    long total = 0;
+    for (int n; (n = in.read(data)) != -1;) {
+      check();
+      total += n;
+      if (total > max)
+        throw new IOException("File is too large.");
+      if (expected >= 0 && total > expected)
+        throw new EOFException("Unexpected file size. Try again.");
+      out.write(data, 0, n);
+      if (progress != null) progress.accept(total);
+    }
+    check();
+    if (total == 0 || (expected >= 0 && total != expected))
+      throw new EOFException("Incomplete download. Try again.");
+    return total;
   }
   static final class Local {
     final Uri uri;

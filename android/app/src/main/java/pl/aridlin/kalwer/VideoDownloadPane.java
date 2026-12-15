@@ -14,6 +14,8 @@ import android.widget.Spinner;
 import org.json.JSONObject;
 
 import java.io.File;
+import java.io.RandomAccessFile;
+import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -142,6 +144,7 @@ final class VideoDownloadPane {
     private String post(String route, String body) throws Exception {
         var connection = popup.api.connect(server + route, "POST");
         try {
+            ServiceApi.prepareDownload(connection);
             payload(connection, body);
             return new String(popup.api.response(connection, 16384), StandardCharsets.UTF_8);
         } finally { connection.disconnect(); }
@@ -182,16 +185,20 @@ final class VideoDownloadPane {
             boolean saved = false;
             try {
                 temporary = File.createTempFile("kalwer-video-", ".part", popup.activity.getCacheDir());
-                transfer(url, choice, temporary);
+                try {
+                    transfer(url, choice, temporary);
+                } catch (EOFException | java.net.SocketException | java.net.SocketTimeoutException |
+                         java.net.ProtocolException interrupted) {
+                    // A POST starts a new conversion and counts against the quota.
+                    popup.api.check();
+                    Thread.sleep(800);
+                    transfer(url, choice, temporary);
+                }
                 popup.api.check();
-                try (OutputStream out = popup.activity.getContentResolver().openOutputStream(destination, "w");
+                try (OutputStream out = popup.activity.getContentResolver().openOutputStream(destination, "wt");
                      InputStream in = Files.newInputStream(temporary.toPath())) {
                     if (out == null) throw new IOException("Could not save this file.");
-                    byte[] chunk = new byte[65536];
-                    for (int count; (count = in.read(chunk)) != -1;) {
-                        popup.api.check();
-                        out.write(chunk, 0, count);
-                    }
+                    popup.api.copyDownload(in, out, temporary.length(), Long.MAX_VALUE, null);
                 }
                 saved = true;
                 complete(() -> popup.status.setText("Saved download."));
@@ -209,28 +216,46 @@ final class VideoDownloadPane {
         String data = form(url) + "&kind=" + choice.kind + "&height=" + (choice.height == 0 ? "" : choice.height);
         var connection = popup.api.connect(server + "download", "POST");
         try {
+            ServiceApi.prepareDownload(connection);
+            connection.setRequestProperty("X-Kalwer-Completion", "size-v1");
             payload(connection, data);
-            if (connection.getResponseCode() != 200) {
+            if (ServiceApi.downloadStatus(connection) != 200) {
                 popup.api.response(connection, 16384);
                 throw new IOException("Download failed.");
             }
             if (!choice.mime().equals(connection.getContentType())) throw new IOException("Unexpected download data.");
-            long bytes = 0, reported = 0;
+            long[] reported = {0};
+            long length = connection.getContentLengthLong();
             try (InputStream in = connection.getInputStream(); OutputStream out = Files.newOutputStream(target.toPath())) {
-                byte[] chunk = new byte[65536];
-                for (int count; (count = in.read(chunk)) != -1;) {
-                    popup.api.check();
-                    out.write(chunk, 0, count);
-                    bytes += count;
-                    if (SystemClock.uptimeMillis() - reported >= 250) {
-                        reported = SystemClock.uptimeMillis();
+                popup.api.copyDownload(in, out, length, Long.MAX_VALUE, bytes -> {
+                    if (SystemClock.uptimeMillis() - reported[0] >= 250) {
+                        reported[0] = SystemClock.uptimeMillis();
                         String status = bytes < 1048576 ? bytes/1024 + " KiB received" : bytes/1048576 + " MiB received";
                         popup.main.post(() -> { if (!popup.disposed && busy) popup.status.setText(status); });
                     }
-                }
+                });
             }
-            if (bytes == 0) throw new IOException("The download was empty.");
+            verify(target, "size-v1".equals(connection.getHeaderField("X-Kalwer-Completion")),
+                    length < 0 && choice.kind.equals("mp4"));
         } finally { connection.disconnect(); }
+    }
+
+    static void verify(File file, boolean footer, boolean fragmented) throws IOException {
+        try (RandomAccessFile data = new RandomAccessFile(file, "rw")) {
+            long length = data.length();
+            if (footer) {
+                length -= 8;
+                if (length <= 0) throw new EOFException("Incomplete download. Try again.");
+                data.seek(length);
+                if (data.readLong() != length) throw new EOFException("Incomplete download. Try again.");
+                data.setLength(length);
+            } else if (fragmented) {
+                // Older Kalwer servers end fragmented MP4s with an mfro box.
+                if (length < 16) throw new EOFException("Incomplete video. Try again.");
+                data.seek(length - 12);
+                if (data.readInt() != 0x6d66726f) throw new EOFException("Incomplete video. Try again.");
+            }
+        }
     }
 
     private void fail(Exception failure) {

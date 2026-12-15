@@ -57,5 +57,38 @@ class DownloaderTest(unittest.TestCase):
         self.assertIn("%C5%BB", result)
 
 
+
+class TransferTest(unittest.TestCase):
+    def test_bounded_google_reads(self):
+        from server import ff_input
+        args = ff_input({"url": "https://r1.googlevideo.com/video", "protocol": "https"})
+        self.assertEqual(args[args.index("-request_size") + 1], "8388608")
+        self.assertIn("-reconnect", args)
+        self.assertNotIn("-request_size", ff_input({"url": "https://video.twimg.com/file"}))
+
+    def test_completion_requires_duration_and_clean_exit(self):
+        import io
+        import sys
+        from server import Handler
+        for elapsed, code, verified in [(10, 0, True), (2, 0, True), (10, 1, True), (10, 0, False)]:
+            h = Handler.__new__(Handler)
+            h.headers = {"X-Kalwer-Completion": "size-v1"} if verified else {}
+            h.request_version = "HTTP/1.1"
+            h.requestline = "POST /download HTTP/1.1"
+            h.wfile = io.BytesIO()
+            # Run a local child with the same stdout/progress channels as FFmpeg.
+            from unittest.mock import patch
+            import subprocess
+            original = subprocess.Popen
+            script = (f"import sys; print('out_time_us={elapsed * 1000000}', file=sys.stderr); "
+                      f"sys.stdout.buffer.write(b'abc'); sys.exit({code})")
+            with patch("server.subprocess.Popen", lambda args, **kw: original([sys.executable, "-c", script], **kw)):
+                h.stream(["ffmpeg", "-loglevel", "error"], "test", "mp4", 10)
+            raw = h.wfile.getvalue()
+            ok = elapsed == 10 and code == 0
+            self.assertEqual(raw.endswith(b"0\r\n\r\n"), ok)
+            self.assertEqual((3).to_bytes(8, "big") in raw, ok and verified)
+
+
 if __name__ == "__main__":
     unittest.main()

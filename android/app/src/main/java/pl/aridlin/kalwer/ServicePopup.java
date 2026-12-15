@@ -453,7 +453,8 @@ final class ServicePopup extends Dialog {
       return;
     }
     task(() -> api.download(activity, url, item.getString("name"),
-                            200L * 1024 * 1024),
+                            memes ? 200L << 20 : 1L << 30,
+                            memes ? -1 : item.optLong("size", -1)),
          value -> preview((File)value, item.optString("name"),
                           !memes && item.optBoolean(
                               "text", item.optString("mime").startsWith("text/")),
