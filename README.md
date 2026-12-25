@@ -647,6 +647,11 @@ rounded surfaces and a selection marker based on your Windows accent.
 It follows the app light or dark preference and adjusts unusually light
 or dark accents for contrast. Existing theme choices are preserved.
 
+**Windows** is also available on Linux under **Color theme**. The Linux
+default remains Forest. The Windows theme uses the GTK light or dark
+preference and accent or selection color, with a blue fallback. If Segoe UI
+is unavailable, Kalwer uses an installed sans-serif font.
+
 **Automatic updates** is on by default for desktop releases. Switch it
 off to stop the startup and hourly checks. You can still run `/updates`
 to check for and install updates manually, including eligible prereleases.

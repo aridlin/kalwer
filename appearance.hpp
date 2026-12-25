@@ -1,6 +1,7 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cctype>
@@ -31,8 +32,22 @@ inline bool atomic_text(const std::filesystem::path& path,const std::string& val
 struct Theme { const char* name; unsigned background,accent,text; };
 // Theme indices are stored in appearance.ini and shared with Android.
 inline constexpr int signal_geometry_theme = 6;
-#ifdef _WIN32
 inline constexpr int windows_theme = 8;
+inline Theme windows_palette(bool light,unsigned argb) {
+    unsigned r=(argb>>16)&255, g=(argb>>8)&255, b=argb&255;
+    // Keep an unusually pale or dark user accent legible against the panel.
+    auto luminance=[&] {
+        auto linear=[](unsigned n){double v=n/255.;return v<=.04045?v/12.92:std::pow((v+.055)/1.055,2.4);};
+        return .2126*linear(r)+.7152*linear(g)+.0722*linear(b);
+    };
+    for(int i=0;i<24 && (light?luminance()>.15:luminance()<.32);++i) {
+        auto shift=[&](unsigned c){return light?c*9/10:c+(255-c)/10;};
+        r=shift(r);g=shift(g);b=shift(b);
+    }
+    return {"Windows",light?0xf3f3f3u:0x202020u,
+            (r<<16)|(g<<8)|b,light?0x1a1a1au:0xf5f5f5u};
+}
+#ifndef __ANDROID__
 inline std::array<Theme,9> themes{{
 #else
 inline constexpr std::array<Theme,8> themes{{
@@ -42,7 +57,7 @@ inline constexpr std::array<Theme,8> themes{{
     {"Violet",0x19142a,0xbba1f6,0xeee7ff},{"Mono",0x191919,0xd0d0d0,0xf4f4f4},
     {"Signal Geometry",0x140f12,signal_geometry::red,0xf9f1eb},
     {"Dither Press",0x031c10,0x86ee76,0xf4f1d9},
-#ifdef _WIN32
+#ifndef __ANDROID__
     {"Windows",0xf3f3f3,0x0067c0,0x1a1a1a},
 #endif
 }};
@@ -51,9 +66,7 @@ struct Appearance {
     int mode=0,popup_mode=0,theme=0,opacity=72,scale=1;
     bool bw=false,keep_halftone=true,popup_keep_halftone=true;
     std::filesystem::path directory;
-#ifdef _WIN32
     bool windows() const { return theme == windows_theme; }
-#endif
     bool press() const { return theme == 7; }
     bool uses_signal_geometry() const { return theme == signal_geometry_theme; }
     void clamp() { mode=std::clamp(mode,0,5); popup_mode=std::clamp(popup_mode,0,5); theme=std::clamp(theme,0,static_cast<int>(themes.size())-1); opacity=std::clamp(opacity,30,95); scale=std::clamp(scale,1,8); }
@@ -75,7 +88,7 @@ struct Appearance {
         unsigned r=(c>>16)&255,g=(c>>8)&255,b=c&255;
         // Theme neutral/green UI surfaces; gameplay's orange, purple and blue retain their meaning.
         if(g<r*.92 || g<b*.9) return c;
-#ifdef _WIN32
+#ifndef __ANDROID__
         if(windows()) {
             const auto& palette=themes[windows_theme];
             const bool light=palette.background==0xf3f3f3;

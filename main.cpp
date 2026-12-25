@@ -133,9 +133,9 @@ constexpr int kQueryLimit = 512;
 constexpr int kOutputWidth = 320;
 constexpr int kOutputHeight = 378;
 #ifdef KALWER_LOCAL_BUILD
-constexpr const char* kKalwerVersion = "0.13.15+local.1";
+constexpr const char* kKalwerVersion = "0.13.16+local.1";
 #else
-constexpr const char* kKalwerVersion = "0.13.15";
+constexpr const char* kKalwerVersion = "0.13.16";
 #endif
 constexpr const char* kLatestReleaseUrl =
     "https://github.com/aridlin/kalwer/releases/latest";
@@ -805,6 +805,32 @@ void invalidate_finished() {
     state.texture_dirty = true;
 }
 
+// GTK 3 exposes the desktop selection color even on desktops without
+// a settings portal. Recheck on each opening to pick up theme changes.
+void refresh_windows_theme(GtkWidget* widget) {
+    auto* context=gtk_widget_get_style_context(widget);
+    gboolean prefer_dark=FALSE;
+    g_object_get(gtk_widget_get_settings(widget),"gtk-application-prefer-dark-theme",&prefer_dark,nullptr);
+    GdkRGBA bg{}, color{};
+    const bool dark=prefer_dark || (gtk_style_context_lookup_color(context,"theme_bg_color",&bg)
+        && .2126*bg.red+.7152*bg.green+.0722*bg.blue < .5);
+    unsigned accent=dark?0x60cdff:0x0067c0;
+    for (auto key : {"accent_bg_color","accent_color","theme_selected_bg_color"}) {
+        if (!gtk_style_context_lookup_color(context,key,&color) || color.alpha<=0) continue;
+        auto channel=[](double x) {return unsigned(std::lround(255*std::clamp(x,0.,1.)));};
+        accent=(channel(color.red)<<16)|(channel(color.green)<<8)|channel(color.blue);
+        break;
+    }
+    auto& theme=kalwer::themes[kalwer::windows_theme];
+    auto next=kalwer::windows_palette(!dark,accent);
+    if (theme.background==next.background && theme.accent==next.accent) return;
+    theme=next;
+    if (kalwer::appearance.windows()) {
+        invalidate_finished();
+        if (state.canvas) gtk_gl_area_queue_render(GTK_GL_AREA(state.canvas));
+    }
+}
+
 GdkPixbuf* result_icon(const std::string& name) {
     const std::string key = name.empty() ? "application-x-executable" : name;
     const auto found = state.icons.find(key);
@@ -973,7 +999,9 @@ void draw_layout(cairo_t* cr, const std::string& text, double x, double y,
                  const std::vector<int>* highlighted = nullptr) {
     PangoLayout* layout = pango_cairo_create_layout(cr);
     PangoFontDescription* description = pango_font_description_from_string(font);
-    if (kalwer::appearance.press() && g_strcmp0(pango_font_description_get_family(description),"Archivo Black") != 0)
+    if (kalwer::appearance.windows())
+        pango_font_description_set_family(description,"Segoe UI, Adwaita Sans, Noto Sans, sans-serif");
+    else if (kalwer::appearance.press() && g_strcmp0(pango_font_description_get_family(description),"Archivo Black") != 0)
         pango_font_description_set_family(description,"IBM Plex Mono");
     pango_layout_set_font_description(layout, description);
     pango_layout_set_text(layout, text.c_str(), -1);
@@ -985,7 +1013,10 @@ void draw_layout(cairo_t* cr, const std::string& text, double x, double y,
             const std::size_t start = byte_offset_for_character(text, position);
             const std::size_t end = byte_offset_for_character(text, position + 1);
             const bool signal = kalwer::appearance.uses_signal_geometry();
-            PangoAttribute* foreground = kalwer::appearance.press() ? pango_attr_foreground_new(134*257,238*257,118*257) : signal
+            const unsigned accent=kalwer::themes[kalwer::windows_theme].accent;
+            PangoAttribute* foreground = kalwer::appearance.windows()
+                ? pango_attr_foreground_new((accent>>16)*257,((accent>>8)&255)*257,(accent&255)*257)
+                : kalwer::appearance.press() ? pango_attr_foreground_new(134*257,238*257,118*257) : signal
                 ? pango_attr_foreground_new(255 * 257, 224 * 257, 138 * 257)
                 : pango_attr_foreground_new(158 * 257, 232 * 257, 180 * 257);
             foreground->start_index = static_cast<guint>(start);
@@ -1010,7 +1041,9 @@ void draw_entry_contents(cairo_t* cr, const std::string& text) {
     PangoLayout* layout = pango_cairo_create_layout(cr);
     PangoFontDescription* description =
         pango_font_description_from_string("JetBrainsMono Nerd Font SemiBold 15");
-    if (kalwer::appearance.press() && g_strcmp0(pango_font_description_get_family(description),"Archivo Black") != 0)
+    if (kalwer::appearance.windows())
+        pango_font_description_set_family(description,"Segoe UI, Adwaita Sans, Noto Sans, sans-serif");
+    else if (kalwer::appearance.press() && g_strcmp0(pango_font_description_get_family(description),"Archivo Black") != 0)
         pango_font_description_set_family(description,"IBM Plex Mono");
     pango_layout_set_font_description(layout, description);
     pango_layout_set_text(layout, placeholder ? "SEARCH THE VAULT" : text.c_str(), -1);
@@ -1045,7 +1078,8 @@ void draw_entry_contents(cairo_t* cr, const std::string& text) {
                              end_position.x / static_cast<double>(PANGO_SCALE);
         cairo_rectangle(cr, std::min(start_x, end_x), 30.0,
                         std::max(1.0, std::abs(end_x - start_x)), 25.0);
-        if (signal) SignalPaint{cr}.source(sg::red_fill);
+        if (kalwer::appearance.windows()) SignalPaint{cr}.source(kalwer::themes[kalwer::windows_theme].accent,.24f);
+        else if (signal) SignalPaint{cr}.source(sg::red_fill);
         else theme_source_rgba(cr, 0.16, 0.48, 0.29, 0.92);
         cairo_fill(cr);
     }
@@ -1089,7 +1123,20 @@ void draw_entry_contents(cairo_t* cr, const std::string& text) {
 void draw_search(cairo_t* cr) {
     namespace sg = kalwer::signal_geometry;
     const bool signal = kalwer::appearance.uses_signal_geometry();
-    if (kalwer::appearance.press()) {
+    if (kalwer::appearance.windows()) {
+        const auto& palette=kalwer::themes[kalwer::windows_theme];
+        const SignalPaint paint{cr};
+        rounded_rectangle(cr,kSearchX,kSearchY,kSearchWidth,search_height(),8);
+        paint.source(palette.background==0xf3f3f3 ? 0xffffff : 0x303030);
+        cairo_fill(cr);
+        paint(kSearchX+6,kSearchY+search_height()-2,kSearchWidth-12,2,palette.accent);
+        paint.source(palette.text);
+        cairo_set_line_width(cr,1.7);
+        cairo_arc(cr,39,43,8,0,2*G_PI);
+        cairo_move_to(cr,45,49);
+        cairo_line_to(cr,52,56);
+        cairo_stroke(cr);
+    } else if (kalwer::appearance.press()) {
         press_key(cr,kSearchX,kSearchY,kSearchWidth,search_height(),true,state.output_game);
     } else if (signal) {
         sg::search(SignalPaint{cr}, kSearchX, kSearchY, kSearchWidth, search_height(),
@@ -1126,13 +1173,13 @@ void draw_search(cairo_t* cr) {
     if (state.inline_view) {
         // The native text view draws selection, IME and the caret.
     } else if (query.empty() && !signal) {
-        draw_layout(cr, "SEARCH THE VAULT", 67, 33,
+        draw_layout(cr, kalwer::appearance.windows() ? "Search apps and commands" : "SEARCH THE VAULT", 67, 33,
                     "JetBrainsMono Nerd Font SemiBold 15", 0.46, 0.67, 0.52);
     } else {
         draw_entry_contents(cr, query);
     }
 
-    draw_layout(cr, "KALWER", signal ? 74 : 67, signal ? 14 : 17,
+    draw_layout(cr, kalwer::appearance.windows() ? "Kalwer" : "KALWER", signal ? 74 : 67, signal ? 14 : 17,
                 kalwer::appearance.press() ? "Archivo Black 10" : signal ? "sans-serif Heavy 9" : "JetBrainsMono Nerd Font Bold 7.5",
                 signal ? .078 : .30, signal ? .059 : .68, signal ? .071 : .47);
     const bool completing = !state.completion_candidates.empty();
@@ -1166,7 +1213,11 @@ void draw_results(cairo_t* cr) {
         const double display_row = index - state.scroll_visual;
         const double y = results_y() + display_row * kRowPitch;
         // Selection is composited over this texture at the animated row position.
-        if (kalwer::appearance.press()) {
+        if (kalwer::appearance.windows()) {
+            rounded_rectangle(cr,kResultX,y,kResultWidth,kRowHeight,6);
+            theme_source_rgba(cr,.07,.15,.10,1);
+            cairo_fill(cr);
+        } else if (kalwer::appearance.press()) {
             press_key(cr,kResultX,y,kResultWidth,kRowHeight,false);
         } else if (signal) {
             kalwer::signal_geometry::row(SignalPaint{cr}, kResultX, y, kResultWidth, kRowHeight);
@@ -1219,7 +1270,7 @@ void draw_results(cairo_t* cr) {
                     "JetBrainsMono Nerd Font Bold 8.5", 0.30, 0.68, 0.47);
     } else if (state.results.size() > kSelectableResults) {
         const double track_y = results_y() + 5;
-        const double track_height = kVisibleResults * kRowPitch - 14;
+        const double track_height = (kalwer::appearance.windows()?kSelectableResults:kVisibleResults) * kRowPitch - 14;
         const double fraction = static_cast<double>(kSelectableResults) / state.results.size();
         const double thumb_height = std::max(26.0, track_height * fraction);
         const int maximum_offset = static_cast<int>(state.results.size()) - kSelectableResults;
@@ -1326,6 +1377,7 @@ bool initialize_gl() {
         uniform float opening;
         uniform float selection_y;
         uniform int press;
+        uniform float windows_fade;
         uniform int has_results;
         uniform int closing;
         uniform int backdrop_mode;
@@ -1366,7 +1418,13 @@ bool initialize_gl() {
                 ui+=vec4(dots*.8,.8)*(1.-ui.a)*panel_mask;
             }
 
-            if (has_results != 0 && press != 0) {
+            if (has_results != 0 && windows_fade > 0.) {
+                vec2 row_center = vec2(325., selection_y + 29.);
+                float sd = rounded_box(point, row_center, vec2(300.,29.), 6.);
+                float marker = rounded_box(point, row_center - vec2(298.,0.), vec2(2.,14.), 2.);
+                float weight = max(.13*(1.-smoothstep(-.5,.5,sd)),1.-smoothstep(-.5,.5,marker));
+                ui = mix(ui, vec4(theme_accent,1.), weight);
+            } else if (has_results != 0 && press != 0) {
                 vec2 q = point - vec2(25.,selection_y);
                 vec2 d = min(q, vec2(600.,58.)-q);
                 float edge = min(min(d.x,d.y), (min(q.x+58.-q.y,600.-q.x+q.y)-12.)*.707);
@@ -1446,6 +1504,8 @@ bool initialize_gl() {
                                   distance_to_site);
             float coverage = backdrop_mode != 0 && keep_halftone==0 ? 1.0 : (point.y < halftone_start ? 1.0 : dot);
 
+            if (windows_fade > 0.)
+                coverage = 1. - smoothstep(windows_fade, windows_fade + 17., point.y);
             float reveal_front = closing != 0
                                      ? ease_out_cubic(opening) *
                                            (logical_size.y + 10.0)
@@ -1563,6 +1623,8 @@ gboolean on_render(GtkGLArea* area, GdkGLContext*, gpointer) {
     unsigned accent=kalwer::themes[kalwer::appearance.theme].accent;
     glUniform3f(glGetUniformLocation(state.gl_program,"theme_accent"),((accent>>16)&255)/255.f,((accent>>8)&255)/255.f,(accent&255)/255.f);
     glUniform1i(glGetUniformLocation(state.gl_program,"press"), kalwer::appearance.press());
+    glUniform1f(glGetUniformLocation(state.gl_program,"windows_fade"),kalwer::appearance.windows()
+        ? results_y()+update_banner.offset()+kSelectableResults*kRowPitch : 0.);
     constexpr auto cream = kalwer::signal_geometry::cream;
     glUniform4f(glGetUniformLocation(state.gl_program, "signal_cream"),
                 (cream >> 16) / 255.f, ((cream >> 8) & 255) / 255.f, (cream & 255) / 255.f,
@@ -2679,9 +2741,11 @@ void open_popup(const kalwer::PopupDocument& document, const std::string& sessio
     vte_terminal_set_font(VTE_TERMINAL(state.output_terminal), font);
     pango_font_description_free(font);
     const bool signal = kalwer::appearance.uses_signal_geometry();
-    const GdkRGBA foreground = kalwer::appearance.press() ? GdkRGBA{244/255.,241/255.,217/255.,1} : signal ? GdkRGBA{249 / 255., 241 / 255., 235 / 255., 1}
+    auto rgba=[](unsigned c){return GdkRGBA{(c>>16)/255.,((c>>8)&255)/255.,(c&255)/255.,1};};
+    const auto& palette=kalwer::themes[kalwer::windows_theme];
+    const GdkRGBA foreground = kalwer::appearance.windows() ? rgba(palette.text) : kalwer::appearance.press() ? GdkRGBA{244/255.,241/255.,217/255.,1} : signal ? GdkRGBA{249 / 255., 241 / 255., 235 / 255., 1}
                                      : GdkRGBA{.81, .89, .82, 1};
-    const GdkRGBA background = kalwer::appearance.press() ? GdkRGBA{3/255.,28/255.,16/255.,1} : signal ? GdkRGBA{17 / 255., 17 / 255., 17 / 255., 1}
+    const GdkRGBA background = kalwer::appearance.windows() ? rgba(palette.background) : kalwer::appearance.press() ? GdkRGBA{3/255.,28/255.,16/255.,1} : signal ? GdkRGBA{17 / 255., 17 / 255., 17 / 255., 1}
                                      : GdkRGBA{0, .075, .043, 1};
     vte_terminal_set_colors(VTE_TERMINAL(state.output_terminal),
                             &foreground, &background, nullptr, 0);
@@ -3379,6 +3443,22 @@ void show_settings_window() {
         "#kalwer-settings spinbutton button { color: #9ee8b4; background: #002414; border: 0; }"
         "#kalwer-settings button.save { color: #00130b; background: #6cd590; border: 0; border-radius: 0; font-weight: bold; padding: 9px 18px; }").c_str(),
         -1, nullptr);
+    if (kalwer::appearance.windows()) {
+        auto* controls=gtk_css_provider_new();
+        auto style=kalwer::theme_css(
+            "#kalwer-settings {border:1px solid #004221;border-radius:8px;}"
+            "#kalwer-settings label {font-family:'Segoe UI','Adwaita Sans',sans-serif;}"
+            "#kalwer-settings spinbutton,#kalwer-settings button.save {border-radius:5px;}"
+            "#kalwer-settings spinbutton, #kalwer-settings combobox button {background:#002e18;color:#cfe3d2;}"
+            "#kalwer-settings button.save {background:#4fae78;color:#00130b;}");
+        gtk_css_provider_load_from_data(controls,style.c_str(),-1,nullptr);
+        gtk_style_context_add_provider_for_screen(gtk_widget_get_screen(state.settings_window),
+            GTK_STYLE_PROVIDER(controls),GTK_STYLE_PROVIDER_PRIORITY_APPLICATION+1);
+        g_signal_connect(state.settings_window,"destroy",G_CALLBACK(+[](GtkWidget* widget,gpointer provider) {
+            gtk_style_context_remove_provider_for_screen(gtk_widget_get_screen(widget),GTK_STYLE_PROVIDER(provider));
+        }),controls);
+        g_object_unref(controls);
+    }
     gtk_style_context_add_provider_for_screen(
         gtk_widget_get_screen(state.settings_window), GTK_STYLE_PROVIDER(css),
         GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
@@ -4278,6 +4358,7 @@ gboolean on_scroll(GtkWidget*, GdkEventScroll* event, gpointer) {
 }
 
 void show_popup() {
+    if (kalwer::appearance.windows()) refresh_windows_theme(state.window);
     const int previous_banner_offset = update_banner.offset();
     update_banner.opened();
     gtk_widget_set_margin_top(state.entry, static_cast<int>(kSearchY) + update_banner.offset());
@@ -4399,6 +4480,10 @@ void activate(GtkApplication* app, gpointer) {
         return FALSE;
     }),nullptr);
     gtk_window_set_title(GTK_WINDOW(state.window), "Kalwer");
+    refresh_windows_theme(state.window);
+    g_signal_connect(state.window,"style-updated",G_CALLBACK(+[](GtkWidget* widget,gpointer) {
+        refresh_windows_theme(widget);
+    }),nullptr);
     gtk_window_set_icon_name(GTK_WINDOW(state.window), "kalwer");
     gtk_window_set_default_size(GTK_WINDOW(state.window), kWindowWidth, kWindowHeight);
     gtk_window_set_resizable(GTK_WINDOW(state.window), FALSE);

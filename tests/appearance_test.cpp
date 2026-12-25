@@ -5,10 +5,20 @@
 using namespace kalwer;
 int main(){
     auto dir=std::filesystem::temp_directory_path()/("kalwer-style-test-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    Appearance a;a.directory=dir;a.mode=2;a.theme=3;a.opacity=60;a.scale=4;a.popup_mode=3;a.bw=true;a.keep_halftone=false;assert(a.save());
+    Appearance a;
+    assert(a.theme==0);
+    assert(windows_palette(true,0x99003080).accent==0x003080);
+    assert(windows_palette(false,0xaa90d0ff).accent==0x90d0ff);
+    assert(windows_palette(true,0xffffff).accent!=0xffffff);
+    assert(windows_palette(false,0).accent!=0);
+    a.directory=dir;a.mode=2;a.theme=3;a.opacity=60;a.scale=4;a.popup_mode=3;a.bw=true;a.keep_halftone=false;assert(a.save());
     Appearance b;b.directory=dir;assert(b.load());assert(b.mode==2 && b.theme==3 && b.opacity==60 && b.scale==4 && b.popup_mode==3 && b.bw && !b.keep_halftone && b.popup_keep_halftone);
     assert(a.save("preset.ini"));b.theme=1;assert(b.load("preset.ini") && b.theme==3);
     atomic_text(dir/"bad.ini","theme=nope");assert(!b.load("bad.ini") && b.theme==3);
+    b.theme=windows_theme;
+    assert(b.save("windows.ini"));b.theme=0;
+    assert(b.load("windows.ini") && b.windows());
+    assert(b.tint(0x00130b)==0xf3f3f3 && b.tint(0xcfe3d2)==0x1a1a1a);
     b.theme=7; assert(b.save("press.ini")); b.theme=0;
     assert(b.load("press.ini") && b.press());
     assert(b.tint(0x00130b)==0x031c10 && b.tint(0xcfe3d2)==0xf4f1d9);

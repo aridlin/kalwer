@@ -92,7 +92,7 @@ constexpr UINT kCommandChangedMessage = WM_APP + 42;
 constexpr UINT kCloseAdminPopupMessage = WM_APP + 45;
 constexpr wchar_t kAdminWindowTitle[] = L"Kalwer Administrator PTY";
 constexpr float kCloseDurationMs = 280.0f;
-constexpr wchar_t kKalwerVersion[] = L"0.13.15";
+constexpr wchar_t kKalwerVersion[] = L"0.13.16";
 constexpr wchar_t kLatestReleaseUrl[] =
     L"https://github.com/aridlin/kalwer/releases/latest";
 
@@ -914,18 +914,7 @@ void refresh_windows_palette() {
         const auto color=GetSysColor(COLOR_HIGHLIGHT);
         argb=(unsigned(GetRValue(color))<<16)|(unsigned(GetGValue(color))<<8)|GetBValue(color);
     }
-    unsigned r=(argb>>16)&255, g=(argb>>8)&255, b=argb&255;
-    // Keep an unusually pale or dark user accent legible against the panel.
-    auto luminance=[&] {
-        auto linear=[](unsigned n){double v=n/255.;return v<=.04045?v/12.92:std::pow((v+.055)/1.055,2.4);};
-        return .2126*linear(r)+.7152*linear(g)+.0722*linear(b);
-    };
-    for(int i=0;i<24 && (light?luminance()>.15:luminance()<.32);++i) {
-        auto shift=[&](unsigned c){return light?c*9/10:c+(255-c)/10;};
-        r=shift(r);g=shift(g);b=shift(b);
-    }
-    kalwer::themes[kalwer::windows_theme]={"Windows",light?0xf3f3f3u:0x202020u,
-                                           (r<<16)|(g<<8)|b,light?0x1a1a1au:0xf5f5f5u};
+    kalwer::themes[kalwer::windows_theme]=kalwer::windows_palette(light!=0,argb);
 }
 
 void load_settings() {
