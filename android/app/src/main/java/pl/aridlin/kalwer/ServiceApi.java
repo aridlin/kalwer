@@ -15,7 +15,7 @@ import javax.crypto.*;
 import javax.crypto.spec.GCMParameterSpec;
 import org.json.*;
 
-final class ServiceApi {
+class ServiceApi {
   static final String MEMES = "https://memes.aridlin.pl/",
                       BIN = "https://bin.aridlin.pl";
   final CookieManager cookies =
@@ -24,6 +24,9 @@ final class ServiceApi {
   volatile HttpURLConnection active;
   void cancel() {
     cancelled = true;
+    disconnect();
+  }
+  void disconnect() {
     HttpURLConnection c = active;
     if (c != null)
       c.disconnect();
@@ -256,12 +259,47 @@ final class ServiceApi {
   }
   static final class Local {
     final Uri uri;
-    final String name, mime;
+    final String name, mime, text;
     Local(Uri u, String n, String m) {
       uri = u;
       name = n;
       mime = m;
+      text = null;
     }
+    // Keep clipboard text in memory until the user confirms the upload.
+    Local(String value, int index) {
+      uri = null;
+      name = index == 0 ? "clipboard.txt" : "clipboard-" + (index + 1) + ".txt";
+      mime = "text/plain";
+      text = value;
+    }
+  }
+  static Local[] clipboardItems(Context context, ClipData clip) throws IOException {
+    if (clip == null || clip.getItemCount() == 0)
+      throw new IOException("Clipboard is empty.");
+    if (clip.getItemCount() > 16)
+      throw new IOException("Copy up to 16 items.");
+    Local[] items = new Local[clip.getItemCount()];
+    for (int i = 0; i < items.length; i++) {
+      ClipData.Item item = clip.getItemAt(i);
+      Uri uri = item.getUri();
+      if (uri != null && "content".equals(uri.getScheme())) {
+        try {
+          items[i] = local(context, uri);
+        } catch (RuntimeException e) {
+          throw new IOException("Cannot read the file. Copy it again or use Upload.", e);
+        }
+        continue;
+      }
+      CharSequence text = item.getText();
+      if (text == null && uri != null && ("https".equalsIgnoreCase(uri.getScheme()) ||
+                                          "http".equalsIgnoreCase(uri.getScheme())))
+        text = uri.toString();
+      if (text == null || text.length() == 0)
+        throw new IOException("Copy text, an image or a file first.");
+      items[i] = new Local(text.toString(), i);
+    }
+    return items;
   }
   static Local local(Context c, Uri uri) {
     String name = uri.getLastPathSegment();
@@ -279,10 +317,16 @@ final class ServiceApi {
                      mime == null ? "application/octet-stream" : mime);
   }
   InputStream open(Context c, Local item) throws IOException {
-    InputStream in = c.getContentResolver().openInputStream(item.uri);
-    if (in == null)
-      throw new IOException("Cannot read file.");
-    return in;
+    if (item.text != null)
+      return new ByteArrayInputStream(item.text.getBytes(StandardCharsets.UTF_8));
+    try {
+      InputStream in = c.getContentResolver().openInputStream(item.uri);
+      if (in != null)
+        return in;
+    } catch (SecurityException | FileNotFoundException e) {
+      throw new IOException("Cannot read the file. Copy or select it again.", e);
+    }
+    throw new IOException("Cannot read file.");
   }
   static String key(Context c) throws Exception {
     String stored =

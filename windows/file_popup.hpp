@@ -130,13 +130,15 @@ struct Gif {
   }
   ~Gif() { data->closed = true; }
 };
+inline std::shared_ptr<Bitmap> scaled_bitmap(IWICImagingFactory *factory,
+                                             IWICBitmapSource *source,
+                                             int maximum,
+                                             std::uint64_t limit = 16000000);
 inline std::shared_ptr<Bitmap> image_thumbnail(const fs::path &path,
                                                int maximum) {
   Microsoft::WRL::ComPtr<IWICImagingFactory> factory;
   Microsoft::WRL::ComPtr<IWICBitmapDecoder> decoder;
   Microsoft::WRL::ComPtr<IWICBitmapFrameDecode> frame;
-  Microsoft::WRL::ComPtr<IWICBitmapScaler> scaled;
-  Microsoft::WRL::ComPtr<IWICFormatConverter> converted;
   if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr,
                               CLSCTX_INPROC_SERVER,
                               IID_PPV_ARGS(factory.GetAddressOf()))) ||
@@ -181,15 +183,22 @@ inline std::shared_ptr<Bitmap> image_thumbnail(const fs::path &path,
       SUCCEEDED(factory->CreateBitmapFlipRotator(rotated.GetAddressOf())) &&
       SUCCEEDED(rotated->Initialize(frame.Get(), transform)))
     rotated.As(&oriented);
+  return scaled_bitmap(factory.Get(), oriented.Get(), maximum);
+}
+inline std::shared_ptr<Bitmap> scaled_bitmap(IWICImagingFactory *factory,
+                                             IWICBitmapSource *source,
+                                             int maximum, std::uint64_t limit) {
+  Microsoft::WRL::ComPtr<IWICBitmapScaler> scaled;
+  Microsoft::WRL::ComPtr<IWICFormatConverter> converted;
   UINT width = 0, height = 0;
-  if (FAILED(oriented->GetSize(&width, &height)) || !width || !height ||
-      std::uint64_t(width) * height > 16000000)
+  if (!source || FAILED(source->GetSize(&width, &height)) || !width || !height ||
+      std::uint64_t(width) * height > limit)
     return {};
   double factor = std::min(1., double(maximum) / std::max(width, height));
   UINT w = std::max(1U, UINT(width * factor)),
        h = std::max(1U, UINT(height * factor));
   if (FAILED(factory->CreateBitmapScaler(scaled.GetAddressOf())) ||
-      FAILED(scaled->Initialize(oriented.Get(), w, h,
+      FAILED(scaled->Initialize(source, w, h,
                                 WICBitmapInterpolationModeFant)) ||
       FAILED(factory->CreateFormatConverter(converted.GetAddressOf())) ||
       FAILED(converted->Initialize(scaled.Get(), GUID_WICPixelFormat32bppPBGRA,
@@ -452,6 +461,149 @@ inline bool copy_text_to_clipboard(HWND owner, const std::wstring &text) {
   CloseClipboard();
   return copied;
 }
+
+// Keep generated text and images in memory only. Explorer files are streamed
+// from their original paths only after the user confirms the review.
+struct BinClipboard {
+  std::vector<fs::path> files;
+  std::string bytes;
+  std::wstring excerpt;
+  std::shared_ptr<Bitmap> preview;
+
+  static std::string block(UINT format) {
+    auto handle = GetClipboardData(format);
+    auto size = handle ? GlobalSize(handle) : 0;
+    if (!size || size > 256u * 1024 * 1024)
+      throw std::runtime_error("Cannot read this clipboard item.");
+    std::string value(size, '\0');
+    auto data = GlobalLock(handle);
+    if (!data)
+      throw std::runtime_error("Clipboard is unavailable.");
+    std::memcpy(value.data(), data, size);
+    GlobalUnlock(handle);
+    return value;
+  }
+
+  void read(DWORD sequence) {
+    using Microsoft::WRL::ComPtr;
+    ComPtr<IWICImagingFactory> factory;
+    ComPtr<IWICBitmap> bitmap;
+    std::string png;
+    {
+      if (!OpenClipboard(nullptr))
+        throw std::runtime_error("Clipboard is unavailable.");
+      struct Close {
+        ~Close() { CloseClipboard(); }
+      } close;
+      if (sequence != GetClipboardSequenceNumber())
+        throw std::runtime_error("Clipboard changed. Try again.");
+      if (auto drop = static_cast<HDROP>(GetClipboardData(CF_HDROP))) {
+        auto count = DragQueryFileW(drop, 0xffffffff, nullptr, 0);
+        if (!count || count > 16)
+          throw std::runtime_error("Copy 1–16 files.");
+        for (UINT i = 0; i < count; ++i) {
+          std::wstring path(DragQueryFileW(drop, i, nullptr, 0) + 1, L'\0');
+          if (path.size() == 1 ||
+              DragQueryFileW(drop, i, path.data(), UINT(path.size())) !=
+                  path.size() - 1)
+            throw std::runtime_error("Cannot read a copied file.");
+          path.pop_back();
+          files.emplace_back(path);
+        }
+      } else {
+        auto format = RegisterClipboardFormatW(L"PNG");
+        if (IsClipboardFormatAvailable(format))
+          png = block(format);
+        else if (auto image =
+                     static_cast<HBITMAP>(GetClipboardData(CF_BITMAP))) {
+          BITMAP info{};
+          if (!GetObjectW(image, sizeof(info), &info) ||
+              std::uint64_t(info.bmWidth) * info.bmHeight > 64000000 ||
+              FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr,
+                                      CLSCTX_INPROC_SERVER,
+                                      IID_PPV_ARGS(&factory))) ||
+              FAILED(factory->CreateBitmapFromHBITMAP(
+                  image, nullptr, WICBitmapIgnoreAlpha, &bitmap)))
+            throw std::runtime_error("Cannot read the clipboard image.");
+        } else if (IsClipboardFormatAvailable(CF_UNICODETEXT)) {
+          auto raw = block(CF_UNICODETEXT);
+          std::wstring text(raw.size() / sizeof(wchar_t), L'\0');
+          std::memcpy(text.data(), raw.data(), text.size() * sizeof(wchar_t));
+          auto end = text.find(L'\0');
+          if (!end || end == std::wstring::npos)
+            throw std::runtime_error("No text on the clipboard.");
+          text.resize(end);
+          excerpt = text.substr(0, 512);
+          if (text.size() > excerpt.size()) {
+            if (IS_HIGH_SURROGATE(excerpt.back()))
+              excerpt.pop_back();
+            excerpt += L"…";
+          }
+          bytes = utf8(text);
+          if (bytes.empty())
+            throw std::runtime_error("Cannot read the clipboard text.");
+          files.emplace_back(L"clipboard.txt");
+          return;
+        } else
+          throw std::runtime_error("Copy text, an image or files first.");
+      }
+    }
+
+    if (!files.empty()) {
+      for (const auto &path : files) {
+        std::error_code ec;
+        if (!path.is_absolute() || !fs::is_regular_file(path, ec))
+          throw std::runtime_error("Copy only accessible files.");
+      }
+      return;
+    }
+    // Decode the registered PNG format when available to preserve alpha.
+    // Windows also supplies CF_BITMAP for DIB and DIBV5 clipboard images.
+    ComPtr<IWICStream> input;
+    ComPtr<IWICBitmapDecoder> decoder;
+    ComPtr<IWICBitmapFrameDecode> frame;
+    IWICBitmapSource *source = bitmap.Get();
+    if (!png.empty()) {
+      if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr,
+                                  CLSCTX_INPROC_SERVER,
+                                  IID_PPV_ARGS(&factory))) ||
+          FAILED(factory->CreateStream(&input)) ||
+          FAILED(input->InitializeFromMemory(
+              reinterpret_cast<BYTE *>(png.data()), DWORD(png.size()))) ||
+          FAILED(factory->CreateDecoder(GUID_ContainerFormatPng, nullptr,
+                                        &decoder)) ||
+          FAILED(decoder->Initialize(input.Get(),
+                                     WICDecodeMetadataCacheOnDemand)) ||
+          FAILED(decoder->GetFrame(0, &frame)))
+        throw std::runtime_error("Cannot read the clipboard image.");
+      source = frame.Get();
+    }
+    preview = scaled_bitmap(factory.Get(), source, 440, 64000000);
+    ComPtr<IStream> stream;
+    ComPtr<IWICBitmapEncoder> encoder;
+    ComPtr<IWICBitmapFrameEncode> output;
+    STATSTG stat{};
+    if (!preview || FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &stream)) ||
+        FAILED(factory->CreateEncoder(GUID_ContainerFormatPng, nullptr,
+                                      &encoder)) ||
+        FAILED(encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache)) ||
+        FAILED(encoder->CreateNewFrame(&output, nullptr)) ||
+        FAILED(output->Initialize(nullptr)) ||
+        FAILED(output->WriteSource(source, nullptr)) ||
+        FAILED(output->Commit()) || FAILED(encoder->Commit()) ||
+        FAILED(stream->Stat(&stat, STATFLAG_NONAME)) || stat.cbSize.HighPart ||
+        !stat.cbSize.LowPart ||
+        FAILED(stream->Seek({}, STREAM_SEEK_SET, nullptr)))
+      throw std::runtime_error("Cannot prepare the clipboard image.");
+    bytes.resize(stat.cbSize.LowPart);
+    ULONG count = 0;
+    if (FAILED(stream->Read(bytes.data(), ULONG(bytes.size()), &count)) ||
+        count != bytes.size())
+      throw std::runtime_error("Cannot read the prepared image.");
+    files.emplace_back(L"clipboard.png");
+  }
+};
+
 inline std::wstring decode_text(std::string text) {
   if (text.starts_with("\xef\xbb\xbf"))
     text.erase(0, 3);
@@ -627,6 +779,7 @@ struct Panel : std::enable_shared_from_this<Panel> {
   HWND owner = nullptr;
   bool incoming = false;
   std::vector<fs::path> shared_paths;
+  std::shared_ptr<const BinClipboard> clipboard;
   std::atomic<bool> alive = true;
   std::string video_server, video_link;
   video_download::Options video_options;
@@ -664,6 +817,7 @@ struct Panel : std::enable_shared_from_this<Panel> {
   void shutdown() {
     alive = false;
     http.cancel();
+    clipboard.reset();
     video.reset();
     animation.reset();
   }
@@ -1106,6 +1260,16 @@ struct Panel : std::enable_shared_from_this<Panel> {
     }
   }
   void back() {
+    if (clipboard) {
+      if (busy) {
+        close();
+      } else {
+        clipboard.reset();
+        review = false;
+        message.clear();
+      }
+      return;
+    }
     if (incoming && !preview && !review) {
       close();
       return;
@@ -1418,8 +1582,23 @@ struct Panel : std::enable_shared_from_this<Panel> {
     notes_fetch({"login", ""}, utf8(*user), utf8(*pass));
   }
 
+  void paste_bin() {
+    if (service != "binup" || busy || preview || review || !shared_paths.empty())
+      return;
+    run(
+        [sequence = GetClipboardSequenceNumber()](Http &) {
+          auto clip = std::make_shared<BinClipboard>();
+          clip->read(sequence);
+          return clip;
+        },
+        [](Panel &p, std::shared_ptr<BinClipboard> clip) {
+          p.clipboard = std::move(clip);
+          p.review = true;
+        });
+    message = "Reading clipboard…";
+  }
   void upload() {
-    if (busy || selected.empty())
+    if (busy || (!clipboard && selected.empty()))
       return;
     auto file = selected;
     auto files =
@@ -1435,7 +1614,9 @@ struct Panel : std::enable_shared_from_this<Panel> {
     }
     auto m = meme;
     run(
-        [file, files, c, name, m](Http &h) {
+        [files, c, name, m, clip = clipboard](Http &h) {
+          if (clip)
+            return upload_bin(h, clip->files, clip->bytes);
           if (!m)
             return upload_bin(h, files);
           std::string links;
@@ -1449,26 +1630,13 @@ struct Panel : std::enable_shared_from_this<Panel> {
           return links;
         },
         [](Panel &p, std::string link) {
-          if (OpenClipboard(p.owner)) {
-            EmptyClipboard();
-            auto value = wide(link);
-            auto memory = GlobalAlloc(GMEM_MOVEABLE,
-                                      (value.size() + 1) * sizeof(wchar_t));
-            if (memory) {
-              auto bytes = GlobalLock(memory);
-              memcpy(bytes, value.c_str(),
-                     (value.size() + 1) * sizeof(wchar_t));
-              GlobalUnlock(memory);
-              if (!SetClipboardData(CF_UNICODETEXT, memory))
-                GlobalFree(memory);
-            }
-            CloseClipboard();
-          }
+          auto copied = copy_text_to_clipboard(p.owner, wide(link));
+          p.clipboard.reset();
           p.choosing = p.review = false;
           p.shared_paths.clear();
           p.query.clear();
           p.fetch();
-          p.message = "Uploaded. Link copied.";
+          p.message = copied ? "Uploaded. Link copied." : "Uploaded.";
         });
     message = "Uploading…";
   }
@@ -1590,6 +1758,13 @@ struct Panel : std::enable_shared_from_this<Panel> {
   }
   bool keydown(UINT key, bool control) {
     try {
+      if (clipboard) {
+        if (key == VK_ESCAPE || key == VK_BACK)
+          back();
+        else if (key == VK_RETURN)
+          upload();
+        return true;
+      }
       if (service == "video-download") {
         if (key == VK_ESCAPE) close();
         else if (!busy && (key == VK_RETURN || (control && key == 'L'))) edit_video();
@@ -1600,7 +1775,9 @@ struct Panel : std::enable_shared_from_this<Panel> {
           back();
         else
           close();
-      } else if (control && key == 'C')
+      } else if (control && key == 'V')
+        paste_bin();
+      else if (control && key == 'C')
         copy_selected();
       else if (control && key == 'L' && (service.empty() || choosing)) {
         auto value = prompt(owner, L"Folder", directory.wstring());

@@ -92,7 +92,7 @@ constexpr UINT kCommandChangedMessage = WM_APP + 42;
 constexpr UINT kCloseAdminPopupMessage = WM_APP + 45;
 constexpr wchar_t kAdminWindowTitle[] = L"Kalwer Administrator PTY";
 constexpr float kCloseDurationMs = 280.0f;
-constexpr wchar_t kKalwerVersion[] = L"0.13.13";
+constexpr wchar_t kKalwerVersion[] = L"0.13.14";
 constexpr wchar_t kLatestReleaseUrl[] =
     L"https://github.com/aridlin/kalwer/releases/latest";
 
@@ -3280,6 +3280,86 @@ void draw_file_panel(float left, float top) {
     }
     return;
   }
+  auto image = [&](const std::shared_ptr<kalwer::winfiles::Bitmap> &bitmap,
+                   float x, float y, float w, float h) {
+    if (!bitmap || !bitmap->handle)
+      return;
+    using Cached =
+        std::pair<std::weak_ptr<kalwer::winfiles::Bitmap>, ComPtr<ID2D1Bitmap>>;
+    static std::map<const kalwer::winfiles::Bitmap *, Cached> cache;
+    static ID2D1DeviceContext *previous = nullptr;
+    if (previous != r.d2d_context.Get()) {
+      cache.clear();
+      previous = r.d2d_context.Get();
+    }
+    for (auto it = cache.begin(); it != cache.end();)
+      if (it->second.first.expired())
+        it = cache.erase(it);
+      else
+        ++it;
+    auto &cached = cache[bitmap.get()];
+    if (!cached.second) {
+      BITMAP info{};
+      if (!GetObjectW(bitmap->handle, sizeof(info), &info) ||
+          info.bmWidth <= 0 || info.bmHeight <= 0 ||
+          std::uint64_t(info.bmWidth) * info.bmHeight > 16000000)
+        return;
+      BITMAPINFO format{};
+      format.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+      format.bmiHeader.biWidth = info.bmWidth;
+      format.bmiHeader.biHeight = -info.bmHeight;
+      format.bmiHeader.biPlanes = 1;
+      format.bmiHeader.biBitCount = 32;
+      format.bmiHeader.biCompression = BI_RGB;
+      std::vector<unsigned char> bytes(size_t(info.bmWidth) * info.bmHeight *
+                                       4);
+      auto dc = CreateCompatibleDC(nullptr);
+      auto copied = GetDIBits(dc, bitmap->handle, 0, info.bmHeight,
+                              bytes.data(), &format, DIB_RGB_COLORS);
+      DeleteDC(dc);
+      if (copied != UINT(info.bmHeight))
+        return;
+      bool alpha = false;
+      for (size_t i = 3; i < bytes.size(); i += 4)
+        if (bytes[i]) {
+          alpha = true;
+          break;
+        }
+      auto properties = D2D1::BitmapProperties(D2D1::PixelFormat(
+          DXGI_FORMAT_B8G8R8A8_UNORM,
+          alpha ? D2D1_ALPHA_MODE_PREMULTIPLIED : D2D1_ALPHA_MODE_IGNORE));
+      if (FAILED(r.d2d_context->CreateBitmap(
+              D2D1::SizeU(info.bmWidth, info.bmHeight), bytes.data(),
+              info.bmWidth * 4, &properties, cached.second.GetAddressOf())))
+        return;
+      cached.first = bitmap;
+    }
+    auto pixels = cached.second;
+    auto size = pixels->GetSize();
+    float scale = std::min(w / size.width, h / size.height);
+    r.d2d_context->DrawBitmap(
+        pixels.Get(), D2D1::RectF(left + x + (w - size.width * scale) / 2,
+                                  top + y + (h - size.height * scale) / 2,
+                                  left + x + (w + size.width * scale) / 2,
+                                  top + y + (h + size.height * scale) / 2));
+  };
+  if (p->clipboard) {
+    const auto &clip = *p->clipboard;
+    for (size_t i = 0; i < clip.files.size(); ++i) {
+      auto y = top + 4.f + 24.f * float(i);
+      draw_text(clip.files[i].filename().wstring(), r.terminal_format.Get(),
+                left, y, left + 440, y + 22, color(.72f, .94f, .79f));
+    }
+    if (!clip.excerpt.empty())
+      draw_text(clip.excerpt, r.subtitle_format.Get(), left, top + 44, left + 440,
+                top + 404, color(.72f, .94f, .79f));
+    image(clip.preview, 0, 44, 440, 360);
+    if (!p->busy)
+      button(L"Upload", 0, 424, 120, [p] { p->upload(); });
+    button(L"Cancel", 130, 424, 120, [p] { p->back(); });
+    text(wide(p->message), 0, 478);
+    return;
+  }
   button(L"Back", 0, 0, 58, [p] { p->back(); });
   button(L"Find", 64, 0, 58, [p] { p->change_query(); });
   if (p->incoming) {
@@ -3362,7 +3442,9 @@ void draw_file_panel(float left, float top) {
     });
     if (p->meme)
       button(L"Key", 264, 0, 48, [p] { p->key(); });
-    button(L"Refresh", 318, 0, 76, [p] { p->fetch(); });
+    else if (!p->preview && !p->review)
+      button(L"Clipboard", 264, 0, 88, [p] { p->paste_bin(); });
+    button(L"Refresh", p->meme ? 318 : 358, 0, 76, [p] { p->fetch(); });
   }
   if (!p->service.empty() && !p->choosing && p->meme) {
     button(wide(p->cat == "all" ? "All categories" : p->cat).c_str(), 0, 36,
@@ -3373,73 +3455,12 @@ void draw_file_panel(float left, float top) {
            [p] { p->browse(kalwer::winfiles::known(FOLDERID_Profile)); });
     button(L"Downloads", 217, 36, 100,
            [p] { p->browse(kalwer::winfiles::known(FOLDERID_Downloads)); });
+    if (p->service == "binup" && !p->review && !p->preview)
+      button(L"Clipboard", 323, 36, 88, [p] { p->paste_bin(); });
   }
   text(p->service.empty() || p->choosing ? p->directory.wstring()
                                          : wide(p->query),
        0, 74);
-  auto image = [&](const std::shared_ptr<kalwer::winfiles::Bitmap> &bitmap,
-                   float x, float y, float w, float h) {
-    if (!bitmap || !bitmap->handle)
-      return;
-    using Cached =
-        std::pair<std::weak_ptr<kalwer::winfiles::Bitmap>, ComPtr<ID2D1Bitmap>>;
-    static std::map<const kalwer::winfiles::Bitmap *, Cached> cache;
-    static ID2D1DeviceContext *previous = nullptr;
-    if (previous != r.d2d_context.Get()) {
-      cache.clear();
-      previous = r.d2d_context.Get();
-    }
-    for (auto it = cache.begin(); it != cache.end();)
-      if (it->second.first.expired())
-        it = cache.erase(it);
-      else
-        ++it;
-    auto &cached = cache[bitmap.get()];
-    if (!cached.second) {
-      BITMAP info{};
-      if (!GetObjectW(bitmap->handle, sizeof(info), &info) ||
-          info.bmWidth <= 0 || info.bmHeight <= 0 ||
-          std::uint64_t(info.bmWidth) * info.bmHeight > 16000000)
-        return;
-      BITMAPINFO format{};
-      format.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-      format.bmiHeader.biWidth = info.bmWidth;
-      format.bmiHeader.biHeight = -info.bmHeight;
-      format.bmiHeader.biPlanes = 1;
-      format.bmiHeader.biBitCount = 32;
-      format.bmiHeader.biCompression = BI_RGB;
-      std::vector<unsigned char> bytes(size_t(info.bmWidth) * info.bmHeight *
-                                       4);
-      auto dc = CreateCompatibleDC(nullptr);
-      auto copied = GetDIBits(dc, bitmap->handle, 0, info.bmHeight,
-                              bytes.data(), &format, DIB_RGB_COLORS);
-      DeleteDC(dc);
-      if (copied != UINT(info.bmHeight))
-        return;
-      bool alpha = false;
-      for (size_t i = 3; i < bytes.size(); i += 4)
-        if (bytes[i]) {
-          alpha = true;
-          break;
-        }
-      auto properties = D2D1::BitmapProperties(D2D1::PixelFormat(
-          DXGI_FORMAT_B8G8R8A8_UNORM,
-          alpha ? D2D1_ALPHA_MODE_PREMULTIPLIED : D2D1_ALPHA_MODE_IGNORE));
-      if (FAILED(r.d2d_context->CreateBitmap(
-              D2D1::SizeU(info.bmWidth, info.bmHeight), bytes.data(),
-              info.bmWidth * 4, &properties, cached.second.GetAddressOf())))
-        return;
-      cached.first = bitmap;
-    }
-    auto pixels = cached.second;
-    auto size = pixels->GetSize();
-    float scale = std::min(w / size.width, h / size.height);
-    r.d2d_context->DrawBitmap(
-        pixels.Get(), D2D1::RectF(left + x + (w - size.width * scale) / 2,
-                                  top + y + (h - size.height * scale) / 2,
-                                  left + x + (w + size.width * scale) / 2,
-                                  top + y + (h + size.height * scale) / 2));
-  };
   if (p->review) {
     text(p->selected.filename().wstring(), 0, 120);
     if (p->meme) {
@@ -4683,7 +4704,7 @@ auto p=state.popup_browser;auto path=p->preview?p->selected:p->visible.empty()?s
             const float logical_x = GET_X_LPARAM(lparam) / scale + (detached_popup() ? kLogicalWidth : 0);
             const float logical_y = GET_Y_LPARAM(lparam) / scale - (detached_popup() ? 0 : update_banner.offset());
             if(state.popup_browser&&!state.popup_closing&&logical_y>=94){
-                auto p=state.popup_browser;p->click(logical_x-kLogicalWidth-40,logical_y-94,false);browser_drag_origin={GET_X_LPARAM(lparam),GET_Y_LPARAM(lparam)};browser_drag_pending=logical_y>=206;if(p->pressed>=0)SetCapture(window);state.render_dirty=true;return 0;
+                auto p=state.popup_browser;p->click(logical_x-kLogicalWidth-40,logical_y-94,false);browser_drag_origin={GET_X_LPARAM(lparam),GET_Y_LPARAM(lparam)};browser_drag_pending=!p->review&&logical_y>=206;if(p->pressed>=0)SetCapture(window);state.render_dirty=true;return 0;
             }
             if (state.popup_game && !state.popup_closing && logical_y>=94) {
                 state.popup_game->pointer((logical_x-kLogicalWidth-40)*420/448.,38+(logical_y-94)*452/506.,1);

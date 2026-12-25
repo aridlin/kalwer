@@ -460,10 +460,13 @@ inline std::string mime(const fs::path &file) {
   auto found = types.find(extension);
   return found == types.end() ? "application/octet-stream" : found->second;
 }
-inline std::string upload_bin(Http &http, const std::vector<fs::path> &files) {
-  if (files.empty() || files.size() > 16)
+template <class Client>
+inline std::string upload_bin(Client &http, const std::vector<fs::path> &files,
+                              const std::string &snapshot = {}) {
+  if (files.empty() || files.size() > 16 ||
+      (!snapshot.empty() && files.size() != 1))
     throw std::runtime_error("Choose 1–16 files.");
-  auto html = http.request("https://bin.aridlin.pl/");
+  std::string html = http.request("https://bin.aridlin.pl/");
   auto field = [&](const char *name) {
     std::smatch found;
     return std::regex_search(html, found,
@@ -480,7 +483,7 @@ inline std::string upload_bin(Http &http, const std::vector<fs::path> &files) {
                {"items", Json::array()}};
   std::uint64_t total = 0;
   for (auto &f : files) {
-    auto size = fs::file_size(f);
+    auto size = snapshot.empty() ? fs::file_size(f) : snapshot.size();
     total += size;
     if (size > 1073741824ULL || total > 2147483648ULL)
       throw std::runtime_error(
@@ -490,32 +493,38 @@ inline std::string upload_bin(Http &http, const std::vector<fs::path> &files) {
                              {"size", size}});
   }
   auto headers = "X-CSRF-Token: " + csrf + "\r\n";
-  auto id =
-      Json::parse(http.request("https://bin.aridlin.pl/uploads", "POST",
-                               body.dump(),
-                               headers + "Content-Type: application/json\r\n"))
-          .at("id")
-          .get<std::string>();
+  const Json session_info = Json::parse(http.request(
+      "https://bin.aridlin.pl/uploads", "POST", body.dump(),
+      headers + "Content-Type: application/json\r\n"));
+  auto id = session_info.at("id").get<std::string>();
   if (!std::regex_match(id, std::regex("[a-f0-9]{48}")))
     throw std::runtime_error("Invalid upload session.");
   auto session = "https://bin.aridlin.pl/uploads/" + id;
   try {
-    std::string chunk(4 * 1024 * 1024, ' ');
+    constexpr size_t chunk_size = 4 * 1024 * 1024;
+    std::string chunk;
     for (size_t i = 0; i < files.size(); i++) {
-      std::ifstream in(files[i], std::ios::binary);
+      std::ifstream in;
+      if (snapshot.empty()) {
+        in.open(files[i], std::ios::binary);
+        if (!in)
+          throw std::runtime_error("Cannot open file.");
+      }
       std::uint64_t offset = 0;
-      while (in) {
-        in.read(chunk.data(), chunk.size());
-        auto count = in.gcount();
-        if (!count)
-          break;
+      const auto size = body["items"][i]["size"].get<std::uint64_t>();
+      while (offset < size) {
+        chunk.resize(size_t(std::min<std::uint64_t>(size - offset, chunk_size)));
+        if (!snapshot.empty())
+          snapshot.copy(chunk.data(), chunk.size(), size_t(offset));
+        else if (!in.read(chunk.data(), chunk.size()))
+          throw std::runtime_error("Cannot read file.");
         std::string answer;
         for (int attempt = 0;; attempt++)
           try {
             answer = http.request(
                 session + "/" + std::to_string(i) +
                     "?offset=" + std::to_string(offset),
-                "PUT", chunk.substr(0, count),
+                "PUT", chunk,
                 headers + "Content-Type: application/octet-stream\r\n");
             break;
           } catch (...) {
@@ -523,14 +532,14 @@ inline std::string upload_bin(Http &http, const std::vector<fs::path> &files) {
             if (attempt)
               throw;
           }
-        offset += count;
+        offset += chunk.size();
         if (Json::parse(answer).at("offset").get<std::uint64_t>() != offset)
           throw std::runtime_error("Chunk was not accepted.");
       }
     }
     auto committed =
         Json::parse(http.request(session + "/commit", "POST", {}, headers));
-    auto rows = Json::parse(http.request("https://bin.aridlin.pl/items"));
+    Json rows = Json::parse(http.request("https://bin.aridlin.pl/items"));
     std::string links;
     for (size_t i = rows.size() > files.size() ? rows.size() - files.size() : 0;
          i < rows.size(); i++) {

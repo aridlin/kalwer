@@ -8,6 +8,7 @@ struct Popup : std::enable_shared_from_this<Popup> {
   GtkWidget *host, *root, *controls, *category = nullptr, *upload_box = nullptr;
   GtkWidget *copy_image_button = nullptr;
   bool meme, alive = true, busy = false, choosing = false, pending_open = false;
+  bool fetching = false;
   unsigned serial = 0;
   int next = -1;
   std::string query, cat = "all";
@@ -37,6 +38,7 @@ struct Popup : std::enable_shared_from_this<Popup> {
           if (!w->session->alive || w->serial != w->session->serial)
             return;
           w->session->busy = false;
+          w->session->fetching = false;
           if (!w->error.empty())
             w->session->status(w->error);
           else
@@ -147,7 +149,7 @@ struct Popup : std::enable_shared_from_this<Popup> {
       files::refill();
       next = -1;
     }
-    busy = true;
+    busy = fetching = true;
     status("Loading…");
     auto page = std::make_shared<Page>();
     auto q = query, c = cat;
@@ -368,6 +370,8 @@ struct Popup : std::enable_shared_from_this<Popup> {
     auto weak = weak_from_this();
     files::external_open = [weak](const std::string &path) {
       if (auto self = weak.lock()) {
+        if (self->busy)
+          return;
         if (g_file_test(path.c_str(), G_FILE_TEST_IS_DIR))
           files::browse(path);
         else
@@ -395,98 +399,309 @@ struct Popup : std::enable_shared_from_this<Popup> {
     gtk_entry_set_text(GTK_ENTRY(files::search), text.c_str());
     fetch(false);
   }
-  void upload_form(const std::string &path) {
+  // GTK may deliver clipboard data after another view has opened.
+  struct ClipboardRequest {
+    std::shared_ptr<Popup> popup;
+    unsigned serial;
+    bool current() const { return popup->alive && popup->serial == serial; }
+    static std::shared_ptr<Popup> finish(gpointer data) {
+      std::unique_ptr<ClipboardRequest> request(
+          static_cast<ClipboardRequest *>(data));
+      if (!request->current())
+        return {};
+      request->popup->busy = false;
+      return request->popup;
+    }
+  };
+  void clipboard() {
+    if (meme || upload_box || (busy && !fetching))
+      return;
+    if (fetching) {
+      g_cancellable_cancel(cancel);
+      g_object_unref(cancel);
+      cancel = g_cancellable_new();
+      fetching = false;
+    }
+    busy = true;
+    pending_open = false;
+    status("Reading clipboard…");
+    gtk_clipboard_request_targets(
+        gtk_clipboard_get(GDK_SELECTION_CLIPBOARD),
+        +[](GtkClipboard *board, GdkAtom *targets, int count, gpointer data) {
+          std::unique_ptr<ClipboardRequest> request(
+              static_cast<ClipboardRequest *>(data));
+          if (!request->current())
+            return;
+          auto gnome =
+              gdk_atom_intern_static_string("x-special/gnome-copied-files");
+          if (count > 0 &&
+              (gtk_targets_include_uri(targets, count) ||
+               std::find(targets, targets + count, gnome) != targets + count)) {
+            auto target = gtk_targets_include_uri(targets, count)
+                              ? gdk_atom_intern_static_string("text/uri-list")
+                              : gnome;
+            gtk_clipboard_request_contents(
+                board, target,
+                +[](GtkClipboard *, GtkSelectionData *selection,
+                    gpointer data) {
+                  auto p = ClipboardRequest::finish(data);
+                  if (!p)
+                    return;
+                  auto bytes = gtk_selection_data_get_data(selection);
+                  int n = gtk_selection_data_get_length(selection);
+                  std::string list;
+                  if (bytes && n > 0)
+                    list.assign(reinterpret_cast<const char *>(bytes), n);
+                  if (list.starts_with("copy\n") || list.starts_with("cut\n"))
+                    list.erase(0, list.find('\n') + 1);
+                  auto uris = g_uri_list_extract_uris(list.c_str());
+                  p->review_uris(uris);
+                  g_strfreev(uris);
+                },
+                request.release());
+          } else if (count > 0 &&
+                     gtk_targets_include_image(targets, count, FALSE)) {
+            gtk_clipboard_request_image(
+                board,
+                +[](GtkClipboard *, GdkPixbuf *image, gpointer data) {
+                  auto p = ClipboardRequest::finish(data);
+                  if (!p)
+                    return;
+                  if (image)
+                    p->review({}, image);
+                  else
+                    p->status("Could not read the clipboard image.");
+                },
+                request.release());
+          } else {
+            gtk_clipboard_request_text(
+                board,
+                +[](GtkClipboard *, const gchar *text, gpointer data) {
+                  auto p = ClipboardRequest::finish(data);
+                  if (!p)
+                    return;
+                  if (text && *text)
+                    p->review({}, nullptr, text);
+                  else
+                    p->status("Copy text, an image or files first.");
+                },
+                request.release());
+          }
+        },
+        new ClipboardRequest{shared_from_this(), ++serial});
+  }
+  void review_uris(gchar **uris) {
+    std::vector<std::string> paths;
+    std::string links;
+    for (auto it = uris; it && *it; ++it) {
+      if (!g_str_has_prefix(*it, "file:")) {
+        if (!links.empty())
+          links += '\n';
+        links += *it;
+        continue;
+      }
+      gchar *host = nullptr;
+      auto path = g_filename_from_uri(*it, &host, nullptr);
+      bool local = !host || !*host || !g_ascii_strcasecmp(host, "localhost");
+      g_free(host);
+      if (path && local && g_utf8_validate(path, -1, nullptr) &&
+          g_file_test(path, G_FILE_TEST_IS_REGULAR) &&
+          g_access(path, R_OK) == 0)
+        paths.emplace_back(path);
+      else {
+        g_free(path);
+        status("Copy readable local files only.");
+        return;
+      }
+      g_free(path);
+    }
+    if (paths.size() > 16)
+      status("Choose up to 16 files.");
+    else if (!paths.empty() && links.empty())
+      review(paths);
+    else if (paths.empty() && !links.empty() &&
+             g_utf8_validate(links.c_str(), -1, nullptr))
+      review({}, nullptr, links.c_str());
+    else
+      status("Copy text, an image or local files.");
+  }
+  void upload_form(const std::string &path) { review({path}); }
+  struct Upload {
+    std::shared_ptr<Popup> self;
+    std::vector<std::string> paths;
+    std::shared_ptr<GdkPixbuf> image;
+    GtkWidget *name = nullptr, *category = nullptr, *text = nullptr;
+  };
+  void review(const std::vector<std::string> &paths, GdkPixbuf *image = nullptr,
+              const char *text = nullptr) {
+    // A folder listing started in the picker must not replace the review.
+    if (files::listing_cancel) {
+      ++files::generation;
+      g_cancellable_cancel(files::listing_cancel);
+    }
+    if (files::previewing)
+      files::back();
+    choosing = true;
+    files::external_more = {};
+    files::external_search = {};
+    files::external_activate = {};
+    gtk_widget_hide(controls);
+    status("");
     if (upload_box)
       gtk_widget_destroy(upload_box);
     upload_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
     gtk_stack_add_named(GTK_STACK(files::stack), upload_box, "upload");
-    auto label =
-        gtk_label_new(std::filesystem::path(path).filename().string().c_str());
-    gtk_label_set_ellipsize(GTK_LABEL(label), PANGO_ELLIPSIZE_MIDDLE);
-    gtk_box_pack_start(GTK_BOX(upload_box), label, FALSE, FALSE, 4);
-    auto name = gtk_entry_new();
-    gtk_entry_set_text(GTK_ENTRY(name),
-                       std::filesystem::path(path).stem().string().c_str());
-    gtk_box_pack_start(GTK_BOX(upload_box), name, FALSE, FALSE, 4);
-    auto choice = gtk_combo_box_text_new();
+    auto data = new Upload{shared_from_this(), paths, {}};
+    auto add = [&](GtkWidget *child, bool expand = false) {
+      gtk_box_pack_start(GTK_BOX(upload_box), child, expand, expand, 4);
+    };
+    if (image) {
+      data->image = std::shared_ptr<GdkPixbuf>(GDK_PIXBUF(g_object_ref(image)),
+                                               g_object_unref);
+      int w = gdk_pixbuf_get_width(image), h = gdk_pixbuf_get_height(image);
+      double scale = std::min({1., 300. / w, 160. / h});
+      auto thumb = gdk_pixbuf_scale_simple(image, std::max(1, int(w * scale)),
+                                           std::max(1, int(h * scale)),
+                                           GDK_INTERP_BILINEAR);
+      add(gtk_image_new_from_pixbuf(thumb), true);
+      g_object_unref(thumb);
+    } else if (text) {
+      auto scroll = gtk_scrolled_window_new(nullptr, nullptr);
+      data->text = gtk_text_view_new();
+      auto view = GTK_TEXT_VIEW(data->text);
+      gtk_text_view_set_left_margin(view, 8);
+      gtk_text_view_set_right_margin(view, 8);
+      gtk_text_view_set_top_margin(view, 6);
+      gtk_widget_set_name(data->text, "binup-clipboard-text");
+      gtk_text_view_set_wrap_mode(view, GTK_WRAP_WORD_CHAR);
+      gtk_text_buffer_set_text(gtk_text_view_get_buffer(view), text, -1);
+      gtk_container_add(GTK_CONTAINER(scroll), data->text);
+      add(scroll, true);
+    } else {
+      auto box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+      for (const auto &path : paths) {
+        auto label =
+            gtk_label_new(std::filesystem::path(path).filename().c_str());
+        gtk_label_set_ellipsize(GTK_LABEL(label), PANGO_ELLIPSIZE_MIDDLE);
+        gtk_widget_set_tooltip_text(label, path.c_str());
+        gtk_box_pack_start(GTK_BOX(box), label, FALSE, FALSE, 0);
+      }
+      if (paths.size() > 1) {
+        auto scroll = gtk_scrolled_window_new(nullptr, nullptr);
+        gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll),
+                                       GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+        gtk_container_add(GTK_CONTAINER(scroll), box);
+        add(scroll, true);
+      } else
+        add(box);
+    }
+    if (paths.size() <= 1) {
+      data->name = gtk_entry_new();
+      auto name = paths.empty()
+                      ? std::string("clipboard")
+                      : std::filesystem::path(paths.front()).stem().string();
+      gtk_entry_set_text(GTK_ENTRY(data->name), name.c_str());
+      add(data->name);
+    }
     if (meme) {
+      data->category = gtk_combo_box_text_new();
       for (const auto &c : categories)
-        gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(choice), c.c_str(),
+        gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(data->category), c.c_str(),
                                   c.c_str());
-      gtk_combo_box_set_active(GTK_COMBO_BOX(choice), 0);
+      gtk_combo_box_set_active(GTK_COMBO_BOX(data->category), 0);
       if (cat != "all")
-        gtk_combo_box_set_active_id(GTK_COMBO_BOX(choice), cat.c_str());
-      gtk_box_pack_start(GTK_BOX(upload_box), choice, FALSE, FALSE, 0);
+        gtk_combo_box_set_active_id(GTK_COMBO_BOX(data->category), cat.c_str());
+      add(data->category);
     }
     auto actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
-    gtk_box_pack_start(GTK_BOX(upload_box), actions, FALSE, FALSE, 4);
+    add(actions);
     auto send = gtk_button_new_with_label("Upload");
     auto back = gtk_button_new_with_label("Cancel");
     gtk_box_pack_start(GTK_BOX(actions), send, TRUE, TRUE, 0);
     gtk_box_pack_start(GTK_BOX(actions), back, TRUE, TRUE, 0);
-    struct Upload {
-      std::shared_ptr<Popup> self;
-      std::string path;
-      GtkWidget *name;
-      GtkWidget *category;
-    };
-    auto data = new Upload{shared_from_this(), path, name, choice};
     g_object_set_data_full(
         G_OBJECT(send), "upload", data,
         +[](gpointer p) { delete static_cast<Upload *>(p); });
-    g_signal_connect(
-        send, "clicked", G_CALLBACK(+[](GtkWidget *button, gpointer) {
-          auto w = static_cast<Upload *>(
-              g_object_get_data(G_OBJECT(button), "upload"));
-          if (w->self->busy)
-            return;
-          std::string category;
-          auto id = gtk_combo_box_get_active_id(GTK_COMBO_BOX(w->category));
-          if (id)
-            category = id;
-          auto name = std::string(gtk_entry_get_text(GTK_ENTRY(w->name)));
-          w->self->send(w->path, category, name);
-        }),
-        nullptr);
+    g_signal_connect(send, "clicked", G_CALLBACK(+[](GtkWidget *, gpointer p) {
+                       auto w = static_cast<Upload *>(p);
+                       w->self->send(*w);
+                     }),
+                     data);
     g_signal_connect_swapped(back, "clicked",
                              G_CALLBACK(+[](Popup *p) { p->restore(); }), this);
     gtk_widget_hide(files::toolbar);
     gtk_widget_hide(files::browser_tools);
     gtk_widget_show_all(upload_box);
     gtk_stack_set_visible_child_name(GTK_STACK(files::stack), "upload");
-    gtk_widget_grab_focus(name);
+    gtk_widget_grab_focus(data->name ? data->name : back);
   }
-  void send(const std::string &path, const std::string &category,
-            const std::string &name) {
+  void send(const Upload &upload) {
     if (busy)
       return;
     if (meme && upload_key().empty()) {
       key_dialog();
       return;
     }
+    auto id = upload.category
+                  ? gtk_combo_box_get_active_id(GTK_COMBO_BOX(upload.category))
+                  : nullptr;
+    std::string category = id ? id : "";
+    std::string name =
+        upload.name ? gtk_entry_get_text(GTK_ENTRY(upload.name)) : "";
+    if (!meme && upload.name &&
+        (name.empty() || name.find_first_of("/\\\r\n") != std::string::npos)) {
+      status("Enter a valid file name.");
+      return;
+    }
+    std::string text;
+    if (upload.text) {
+      auto buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(upload.text));
+      GtkTextIter start, end;
+      gtk_text_buffer_get_bounds(buffer, &start, &end);
+      auto value = gtk_text_buffer_get_text(buffer, &start, &end, FALSE);
+      text = value;
+      g_free(value);
+      if (text.empty()) {
+        status("Enter some text first.");
+        return;
+      }
+    }
     busy = true;
     status("Uploading…");
     auto result = std::make_shared<std::string>();
-    auto token = cancel;
-    g_object_ref(token);
+    auto token = std::shared_ptr<GCancellable>(
+        G_CANCELLABLE(g_object_ref(cancel)), g_object_unref);
     async(
-        [m = meme, result, path, category, name, token] {
-          try {
-            if (m)
-              *result = upload_meme(path, category, name, token);
-            else {
-              auto urls = upload_bin({path}, token);
-              for (auto &url : urls) {
-                if (!result->empty())
-                  *result += '\n';
-                *result += url;
-              }
-            }
-          } catch (...) {
-            g_object_unref(token);
-            throw;
+        [m = meme, result, paths = upload.paths, category, name, token,
+         image = upload.image, text = std::move(text)]() mutable {
+          if (m) {
+            *result = upload_meme(paths.front(), category, name, token.get());
+            return;
           }
-          g_object_unref(token);
+          std::vector<BinFile> files;
+          if (image) {
+            gchar *data = nullptr;
+            gsize length = 0;
+            if (!gdk_pixbuf_save_to_buffer(image.get(), &data, &length, "png",
+                                           nullptr, nullptr))
+              throw std::runtime_error("Could not encode the clipboard image.");
+            std::unique_ptr<gchar, decltype(&g_free)> bytes(data, g_free);
+            files.push_back({name + ".png", std::string(data, length)});
+          } else if (!text.empty()) {
+            files.push_back({name + ".txt", std::move(text)});
+          } else {
+            for (const std::filesystem::path path : paths) {
+              auto filename = paths.size() == 1
+                                  ? name + path.extension().string()
+                                  : path.filename().string();
+              files.push_back({filename, path});
+            }
+          }
+          for (auto &url : upload_bin(std::move(files), token.get())) {
+            if (!result->empty())
+              *result += '\n';
+            *result += url;
+          }
         },
         [self = shared_from_this(), result] {
           gtk_clipboard_set_text(gtk_clipboard_get(GDK_SELECTION_CLIPBOARD),
@@ -499,6 +714,7 @@ struct Popup : std::enable_shared_from_this<Popup> {
     if (busy)
       return;
     choosing = true;
+    gtk_widget_hide(controls);
     files::external_more = {};
     files::external_search = {};
     files::external_activate = {};
@@ -562,6 +778,28 @@ inline GtkWidget *create(GtkWidget *host, bool meme,
     g_signal_connect_swapped(b, "clicked", callback, session.get());
   };
   action("Upload", G_CALLBACK(+[](Popup *p) { p->choose(); }));
+  if (!meme) {
+    auto paste = G_CALLBACK(+[](Popup *p) { p->clipboard(); });
+    action("Clipboard", paste);
+    auto button = gtk_button_new_with_label("Clipboard");
+    gtk_box_pack_start(GTK_BOX(files::toolbar), button, FALSE, FALSE, 0);
+    gtk_box_reorder_child(GTK_BOX(files::toolbar), button, 3);
+    gtk_widget_show(button);
+    g_signal_connect_swapped(button, "clicked", paste, session.get());
+    g_signal_connect(host, "key-press-event",
+                     G_CALLBACK(+[](GtkWidget *host, GdkEventKey *key,
+                                    gpointer data) -> gboolean {
+                       auto p = static_cast<Popup *>(data);
+                       auto focus = gtk_window_get_focus(GTK_WINDOW(host));
+                       if (p->upload_box || !(key->state & GDK_CONTROL_MASK) ||
+                           gdk_keyval_to_lower(key->keyval) != GDK_KEY_v ||
+                           GTK_IS_EDITABLE(focus) || GTK_IS_TEXT_VIEW(focus))
+                         return FALSE;
+                       p->clipboard();
+                       return TRUE;
+                     }),
+                     session.get());
+  }
   action("Text", G_CALLBACK(+[](Popup *p) { p->text_form(); }));
   if (meme)
     action("Key", G_CALLBACK(+[](Popup *p) { p->key_dialog(); }));

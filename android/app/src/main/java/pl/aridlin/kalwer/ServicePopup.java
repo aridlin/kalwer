@@ -36,7 +36,7 @@ final class ServicePopup extends Dialog {
         }
       };
   final Handler main = new Handler(Looper.getMainLooper());
-  final ServiceApi api = new ServiceApi();
+  final ServiceApi api;
   final BaseAdapter adapter = new BaseAdapter() {
     public int getCount() { return items.size(); }
     public Object getItem(int p) { return items.get(p); }
@@ -76,6 +76,8 @@ final class ServicePopup extends Dialog {
     }
   };
   boolean disposed, busy, preview, settingCategories;
+  Future<?> listing;
+  boolean reloadGallery;
   int generation, next = 0;
   VideoView video;
   android.graphics.drawable.AnimatedImageDrawable animation;
@@ -84,7 +86,12 @@ final class ServicePopup extends Dialog {
   final Runnable debounced = () -> load(false);
   ServicePopup(Activity a, android.content.SharedPreferences p, boolean meme,
                Bitmap snapshot, Runnable closed) {
+    this(a, p, meme, snapshot, closed, new ServiceApi());
+  }
+  ServicePopup(Activity a, android.content.SharedPreferences p, boolean meme,
+               Bitmap snapshot, Runnable closed, ServiceApi service) {
     super(a);
+    api = service;
     activity = a;
     prefs = p;
     memes = meme;
@@ -148,6 +155,8 @@ final class ServicePopup extends Dialog {
     root.addView(bar);
     actions = new LinearLayout(a);
     actions.addView(button("Upload", this::pick));
+    if (!memes)
+      actions.addView(button("Clipboard", this::pasteClipboard));
     actions.addView(button("Text", this::textForm));
     if (memes)
       actions.addView(button("Key", this::keyForm));
@@ -295,12 +304,13 @@ final class ServicePopup extends Dialog {
   interface Done {
     void run(Object value) throws Exception;
   }
-  void task(Job job, Done done) {
+  Future<?> task(Job job, Done done) {
     if (busy || disposed)
-      return;
+      return null;
+    int token = generation;
     busy = true;
     status.setText("Loading…");
-    io.execute(() -> {
+    return io.submit(() -> {
       Object result = null;
       Exception error = null;
       try {
@@ -311,8 +321,9 @@ final class ServicePopup extends Dialog {
       Object value = result;
       Exception failure = error;
       main.post(() -> {
-        if (disposed)
+        if (disposed || generation != token)
           return;
+        listing = null;
         busy = false;
         if (failure != null) {
           status.setText(failure.getMessage() == null
@@ -341,7 +352,8 @@ final class ServicePopup extends Dialog {
       adapter.notifyDataSetChanged();
       next = -1;
     }
-    task(() -> memes ? api.memes(q, cat, offset) : api.bin(), value -> {
+    reloadGallery = false;
+    listing = task(() -> memes ? api.memes(q, cat, offset) : api.bin(), value -> {
       JSONArray rows;
       if (memes) {
         JSONObject page = (JSONObject)value;
@@ -430,6 +442,7 @@ final class ServicePopup extends Dialog {
   }
   void gallery() {
     stopVideo();
+    pending.clear();
     preview = false;
     getWindow().setSoftInputMode(
         WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN |
@@ -441,6 +454,8 @@ final class ServicePopup extends Dialog {
     search.setVisibility(View.VISIBLE);
     category.setVisibility(memes ? View.VISIBLE : View.GONE);
     root.animate().alpha(1).setDuration(140);
+    if (reloadGallery)
+      load(false);
   }
   void open(JSONObject item) {
     if (busy)
@@ -630,6 +645,31 @@ final class ServicePopup extends Dialog {
                         .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
     activity.startActivityForResult(intent, PICK);
   }
+  void pasteClipboard() {
+    if (disposed || memes || (busy && listing == null))
+      return;
+    ClipData clip;
+    try {
+      clip = activity.getSystemService(ClipboardManager.class).getPrimaryClip();
+    } catch (RuntimeException e) {
+      status.setText("Cannot read the clipboard. Copy the item again.");
+      return;
+    }
+    // Let an immediate tap interrupt the gallery request, never an upload.
+    if (listing != null) {
+      generation++;
+      listing.cancel(true);
+      listing = null;
+      api.disconnect();
+      busy = false;
+      reloadGallery = true;
+    }
+    task(() -> ServiceApi.clipboardItems(activity, clip), value -> {
+      pending.clear();
+      Collections.addAll(pending, (ServiceApi.Local[])value);
+      review();
+    });
+  }
   void result(int request, int result, Intent data) {
     if (request == VideoDownloadPane.SAVE) {
       if (downloader != null) downloader.result(result, data);
@@ -724,8 +764,16 @@ final class ServicePopup extends Dialog {
       name.setTextColor(color());
       form.addView(name);
     } else {
-      for (ServiceApi.Local item : pending)
+      for (ServiceApi.Local item : pending) {
         form.addView(text(item.name, 13));
+        if (item.text != null) {
+          TextView snippet = text(item.text.length() <= 256 ? item.text :
+                                      item.text.substring(0, 256) + "…", 13);
+          snippet.setMaxLines(4);
+          snippet.setEllipsize(android.text.TextUtils.TruncateAt.END);
+          form.addView(snippet);
+        }
+      }
     }
     Spinner destination = new Spinner(activity);
     ArrayList<String> cats = new ArrayList<>();
@@ -761,7 +809,6 @@ final class ServicePopup extends Dialog {
             ((ClipboardManager)activity.getSystemService(
                  Context.CLIPBOARD_SERVICE))
                 .setPrimaryClip(ClipData.newPlainText("Link", (String)value));
-            pending.clear();
             gallery();
             load(false);
             status.setText("Uploaded. Link copied.");
@@ -770,7 +817,6 @@ final class ServicePopup extends Dialog {
     form.addView(button("Cancel", () -> {
       if (busy)
         return;
-      pending.clear();
       gallery();
     }));
     if (rename) {
@@ -842,6 +888,7 @@ final class ServicePopup extends Dialog {
     if (disposed)
       return;
     disposed = true;
+    pending.clear();
     main.removeCallbacksAndMessages(null);
     stopVideo();
     api.cancel();

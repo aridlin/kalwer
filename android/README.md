@@ -195,8 +195,10 @@ to touch controls. Desktop shell jobs, SSH configuration and plocate indexing
 remain platform-specific.
 
 `/memes` and `/binup` use native styled gallery/upload popups. Share files or text
-to Kalwer from another app, choose Binup or Memes, and confirm Upload. Binup
-appends to the current paste. Memes uses a private upload key: import it once
+to Kalwer from another app, choose Binup or Memes, and confirm Upload. In
+`/binup`, tap **Clipboard** to review copied text, links, images or files, then
+**Upload** to append them to the current paste and copy the resulting links.
+Memes uses a private upload key. Import it once
 with Key → Import file. Android Keystore protects the saved key; no key is
 packaged in the APK. Downloaded previews share read-only content URIs.
 

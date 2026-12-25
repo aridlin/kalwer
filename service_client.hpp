@@ -1,15 +1,18 @@
 #pragma once
-#include <curl/curl.h>
 #include <atomic>
+#include <curl/curl.h>
 #include <filesystem>
 #include <fstream>
 #include <gio/gio.h>
 #include <glib/gstdio.h>
 #include <json-glib/json-glib.h>
+#include <memory>
 #include <mutex>
 #include <regex>
+#include <sstream>
 #include <stdexcept>
 #include <string>
+#include <variant>
 #include <vector>
 namespace kalwer::services {
 inline constexpr const char *meme_base = "https://memes.aridlin.pl/";
@@ -395,10 +398,14 @@ inline Page bin_items(GCancellable *cancel = nullptr) {
   }
   return page;
 }
-inline std::vector<std::string>
-upload_bin(const std::vector<std::string> &paths,
-           GCancellable *cancel = nullptr) {
-  if (paths.empty() || paths.size() > 16)
+struct BinFile {
+  std::string name;
+  // Clipboard text and images stay in memory. Regular files stream from disk.
+  std::variant<std::filesystem::path, std::string> source;
+};
+inline std::vector<std::string> upload_bin(std::vector<BinFile> files,
+                                           GCancellable *cancel = nullptr) {
+  if (files.empty() || files.size() > 16)
     throw std::runtime_error("Choose between one and 16 files.");
   Http http;
   http.cancel = cancel;
@@ -416,21 +423,23 @@ upload_bin(const std::vector<std::string> &paths,
       "{\"action\":" + quote(revision.empty() ? "replace" : "append") +
       ",\"revision\":" + quote(revision) + ",\"items\":[";
   guint64 total = 0;
-  for (size_t i = 0; i < paths.size(); ++i) {
-    auto size = std::filesystem::file_size(paths[i]);
+  for (size_t i = 0; i < files.size(); ++i) {
+    const auto &file = files[i];
+    auto path = std::get_if<std::filesystem::path>(&file.source);
+    auto size = path ? std::filesystem::file_size(*path)
+                     : std::get<std::string>(file.source).size();
     total += size;
     if (size > 1024ULL * 1024 * 1024 || total > 2ULL * 1024 * 1024 * 1024)
       throw std::runtime_error(
           "Binup allows 1 GiB per file and 2 GiB per paste.");
     if (i)
       body += ",";
-    auto type = g_content_type_guess(paths[i].c_str(), nullptr, 0, nullptr);
+    auto type = g_content_type_guess(file.name.c_str(), nullptr, 0, nullptr);
     auto mime = g_content_type_get_mime_type(type);
     g_free(type);
     std::string content_type = mime ? mime : "application/octet-stream";
     g_free(mime);
-    body += "{\"name\":" +
-            quote(std::filesystem::path(paths[i]).filename().string()) +
+    body += "{\"name\":" + quote(file.name) +
             ",\"mime\":" + quote(content_type) +
             ",\"size\":" + std::to_string(size) + "}";
   }
@@ -445,12 +454,20 @@ upload_bin(const std::vector<std::string> &paths,
   auto base = std::string(bin_base) + "/uploads/" + id;
   try {
     std::vector<char> chunk(4 * 1024 * 1024);
-    for (size_t i = 0; i < paths.size(); ++i) {
-      std::ifstream input(paths[i], std::ios::binary);
+    for (size_t i = 0; i < files.size(); ++i) {
+      auto &source = files[i].source;
+      std::unique_ptr<std::istream> input;
+      if (auto path = std::get_if<std::filesystem::path>(&source))
+        input = std::make_unique<std::ifstream>(*path, std::ios::binary);
+      else
+        input = std::make_unique<std::istringstream>(
+            std::move(std::get<std::string>(source)));
+      if (!*input)
+        throw std::runtime_error("Could not open this file.");
       guint64 offset = 0;
-      while (input) {
-        input.read(chunk.data(), chunk.size());
-        auto count = input.gcount();
+      while (*input) {
+        input->read(chunk.data(), chunk.size());
+        auto count = input->gcount();
         if (count <= 0)
           break;
         std::string data(chunk.data(), count);
@@ -473,6 +490,8 @@ upload_bin(const std::vector<std::string> &paths,
             static_cast<gint64>(offset))
           throw std::runtime_error("The server did not accept this chunk.");
       }
+      if (input->bad())
+        throw std::runtime_error("Could not read this file.");
     }
     Json committed(
         http.request(base + "/commit", "POST", "", {"X-CSRF-Token: " + csrf}));
@@ -482,8 +501,8 @@ upload_bin(const std::vector<std::string> &paths,
     for (auto &item : result.items)
       if (item.url.find("revision=" + rev) != std::string::npos)
         urls.push_back(item.url);
-    if (urls.size() >= paths.size())
-      urls.erase(urls.begin(), urls.end() - paths.size());
+    if (urls.size() >= files.size())
+      urls.erase(urls.begin(), urls.end() - files.size());
     if (urls.empty())
       urls.push_back(std::string(bin_base) + "/");
     return urls;

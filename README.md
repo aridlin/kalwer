@@ -598,7 +598,10 @@ Windows and Android do not yet implement `&` categories.
 `/memes` browses and searches memes.aridlin.pl with category filters, cached previews,
 copy and file dragging. Upload uses a private key saved in Kalwer settings; browser
 2FA remains unchanged. `/binup` browses the current paste and uploads files or text,
-appending to an existing paste and copying the resulting link. Video previews use
+appending to an existing paste and copying the resulting link. In `/binup`,
+choose **Clipboard** to review copied text, links, images or files, then
+**Upload** to send them. On desktop, **Ctrl+V** also opens the review when
+you are browsing the gallery outside a text field. Video previews use
 installed GStreamer codecs (`gst-plugins-good` and `gst-libav` on Arch). Android supports both commands and accepts files or
 text through the system Share menu, with a Binup/Memes destination and upload review.
 Import the private Memes key once through **Key → Import file** on Android; it is

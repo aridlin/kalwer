@@ -761,8 +761,8 @@ inline gboolean key(GdkEventKey *e) {
       close_requested();
     return TRUE;
   }
-  if (GTK_IS_EDITABLE(gtk_window_get_focus(GTK_WINDOW(window))) &&
-      g_strcmp0(gtk_stack_get_visible_child_name(GTK_STACK(stack)), "upload") == 0)
+  auto page = gtk_stack_get_visible_child_name(GTK_STACK(stack));
+  if (g_strcmp0(page, "upload") == 0 || g_strcmp0(page, "text") == 0)
     return FALSE;
   if (!previewing && (e->state & GDK_CONTROL_MASK) &&
       (e->keyval == GDK_KEY_f || e->keyval == GDK_KEY_l)) {
@@ -863,8 +863,11 @@ inline GtkCssProvider* apply_file_style(GtkWidget* host) {
           "{background:#073c23;border-color:#75d191;} "
           "#kalwer-file-content flowboxchild:hover {background:#082f1e;} "
           "#kalwer-file-content textview text "
-          "{background:transparent;color:#cfe3d2;} #kalwer-file-content "
-          "entry selection {background:#256c43;} "
+          "{background:transparent;color:#cfe3d2;} "
+          "#kalwer-file-content #binup-clipboard-text,"
+          "#kalwer-file-content #binup-clipboard-text text "
+          "{background:#002215;color:#cfe3d2;} "
+          "#kalwer-file-content entry selection {background:#256c43;} "
           "#kalwer-file-content scrollbar slider "
           "{background:#315f43;min-width:4px;min-height:20px;}")
           .c_str(),
