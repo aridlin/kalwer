@@ -79,6 +79,7 @@ public final class MainActivity extends Activity {
     private String rewardedCalculation="";
     private static final int IMPORT_WAD=904, IMPORT_KAR=905;
     private static final String[] GAME_COMMANDS={"/snake","/minesweeper","/peggle","/pvz","/chess","/shop","/tetris","/breakout","/kar","/koom","/games"};
+    private static final int[] GAME_DISPLAY_ORDER = {10, 5, 7, 4, 8, 9, 1, 2, 3, 0, 6};
     private static final String[] GAME_NAMES={"Snake","Minesweeper","Peggle","Garden Defense","Chess","Koin Shop","Tetris","Breakout","Kar","Koom","Games"};
     private void addPassive(int amount){long total=prefs.getLong("passive_koins",0);if(total<999999999999L-amount)prefs.edit().putLong("passive_koins",total+amount).apply();}
     private void openGame(int kind,boolean unlock){
@@ -590,18 +591,8 @@ public final class MainActivity extends Activity {
             results.add(new Result("Kalwer settings", "Transparency, query memory & controls", "⚙", this::settings, null));
         } else if(q.startsWith("/")) {
             String command = q.toLowerCase(java.util.Locale.ROOT);
-            if (DOWNLOAD.startsWith(command) || command.startsWith(DOWNLOAD + " ")) {
-                String link = q.substring(Math.min(q.length(), DOWNLOAD.length())).trim();
-                results.add(new Result("Video download", "Download MP4 or MP3", "↓",
-                        () -> downloadVideo(link), null));
-            }
-            if (DOWNLOAD_SERVER.startsWith(command) || command.startsWith(DOWNLOAD_SERVER + " ")) {
-                String address = q.substring(Math.min(q.length(), DOWNLOAD_SERVER.length())).trim();
-                results.add(new Result("Download server", "Set the video download server", "⚙",
-                        () -> configureDownload(address, null), null));
-            }
+            addCommand(command, "/settings", "⚙", "Kalwer settings", "Appearance and controls", this::settings);
             addCommand(command, "/help", "Help", "Commands and shortcuts", () -> showHelp(false));
-            addCommand(command, "/about", "About Kalwer", "Version and credits", () -> showHelp(true));
             addCommand(command, "/apps", "Apps", "Search installed apps", () -> setQuery(""));
             addCommand(command, "/files", "Find files", "Search a selected folder", () -> setQuery(":"));
             if (command.startsWith("/files ")) {
@@ -610,21 +601,41 @@ public final class MainActivity extends Activity {
             }
             addCommand(command, "/web", "Web search", "Search Google", () -> setQuery("? "));
             if (command.startsWith("/web ")) addGoogle(q.substring("/web ".length()));
+            addCommand(command, "/file", "▤", "Files", "Browse, preview, copy and share", () -> openFiles(true, null));
+            if (command.startsWith("/file "))
+                results.add(new Result("Files", "Browse, preview, copy and share", "▤", () -> openFiles(true, null), null));
+            addCommand(command, "/categories", "App groups", "Manage &group shortcuts",
+                    () -> AppGroups.manage(this, prefs, apps, this::refreshResults));
+            addCommand(command, "/updates", "↓", "Kalwer updates", "Check and install updates", () -> updates.check(true));
+            addCommand(command, "/wemote", "☺", "Emoticons", "Search and copy emoticons", () -> setQuery("/wemote "));
+            addCommand(command, "/unicode", "+", "Unicode", "Search characters or enter a hex code", () -> setQuery("+"));
+            addCommand(command, "/binup", "↑", "Binup", "Files and text", () -> openService(false));
+            addCommand(command, "/memes", "▧", "Memes", "Browse and upload", () -> openService(true));
+            if (DOWNLOAD.startsWith(command) || command.startsWith(DOWNLOAD + " ")) {
+                String link = q.substring(Math.min(q.length(), DOWNLOAD.length())).trim();
+                results.add(new Result("Video download", "Download MP4 or MP3", "↓",
+                        () -> downloadVideo(link), null));
+            }
+            // Game indices belong to the native runtime. Only change their display order.
+            if (command.equals("/unlockall")) results.add(new Result("Unlock games", "", "", () -> openGame(10, true), null));
+            else if (command.equals("/doom")) results.add(new Result("Koom", "Play", "", () -> openGame(9, false), null));
+            else {
+                for (int kind : GAME_DISPLAY_ORDER) {
+                    addCommand(command, GAME_COMMANDS[kind], GAME_NAMES[kind], GAME_COMMANDS[kind], () -> openGame(kind, false));
+                }
+                addCommand(command, "/koins", "Koin Shop", "Balance, purchases and upgrades", () -> openGame(5, false));
+            }
+            if (DOWNLOAD_SERVER.startsWith(command) || command.startsWith(DOWNLOAD_SERVER + " ")) {
+                String address = q.substring(Math.min(q.length(), DOWNLOAD_SERVER.length())).trim();
+                results.add(new Result("Download server", "Set the video download server", "⚙",
+                        () -> configureDownload(address, null), null));
+            }
             addCommand(command, "/config-save", "Export appearance", "Save an appearance preset", () -> pickConfig(true));
             addCommand(command, "/config-load", "Import appearance", "Restore an appearance preset", () -> pickConfig(false));
             addCommand(command, "/wad-import", "Import WAD", "Open a Doom-compatible WAD", () -> pickGamePack(false));
             addCommand(command, "/kar-import", "Import Kar artwork", "Open a .karp and optional .kars file", () -> pickGamePack(true));
+            addCommand(command, "/about", "About Kalwer", "Version and credits", () -> showHelp(true));
             addCommand(command, "/exit", "Close Kalwer", "", this::finish);
-            if("/memes".startsWith(q))results.add(new Result("Memes","Browse and upload","▧",()->openService(true),null));
-            if("/binup".startsWith(q))results.add(new Result("Binup","Files and text","↑",()->openService(false),null));
-            if("/file".startsWith(q) || q.startsWith("/file "))results.add(new Result("Files","Browse, preview, copy and share","▤",()->openFiles(true),null));
-            if("/wemote".startsWith(q))results.add(new Result("Emoticons","Search and copy emoticons","☺",()->setQuery("/wemote "),null));
-            if("/unicode".startsWith(q))results.add(new Result("Unicode","Search characters or enter a hex code","+",()->setQuery("+"),null));
-            if("/categories".startsWith(q))results.add(new Result("App groups","Manage &group shortcuts","",()->AppGroups.manage(this,prefs,apps,this::refreshResults),null));
-            if(q.equals("/unlockall"))results.add(new Result("Unlock games","","",()->openGame(10,true),null));
-            else if(q.equals("/doom"))results.add(new Result("Koom","Play","",()->openGame(9,false),null));
-            else if(q.equals("/koins"))results.add(new Result("Koin Shop","Balance, purchases and upgrades","",()->openGame(5,false),null));
-            else for(int i=0;i<GAME_COMMANDS.length;i++)if(GAME_COMMANDS[i].startsWith(q)){final int kind=i;results.add(new Result(GAME_NAMES[i],GAME_COMMANDS[i],"",()->openGame(kind,false),null));}
         } else if (q.startsWith("?")) {
             if (!SearchLogic.googleQuery(q).isEmpty()) addGoogle(q);
         } else if (q.startsWith(">")) {
@@ -666,8 +677,12 @@ public final class MainActivity extends Activity {
     }
 
     private void addCommand(String query, String command, String title, String detail, Runnable action) {
+        addCommand(query, command, "", title, detail, action);
+    }
+
+    private void addCommand(String query, String command, String symbol, String title, String detail, Runnable action) {
         if (command.startsWith(query)) {
-            Result row = new Result(title, detail, "", action, null);
+            Result row = new Result(title, detail, symbol, action, null);
             if (command.equals(query)) results.add(0, row);
             else results.add(row);
         }

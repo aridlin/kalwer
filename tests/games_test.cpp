@@ -5,6 +5,15 @@
 using namespace kalwer::games;
 void advance(Game& g,double seconds) { for(int i=0;i<int(seconds*240);++i) g.tick(1./240); }
 int main() {
+    const auto slash=kalwer::matching_commands("/");
+    assert(slash.size()>5 && slash.front()->name=="/settings" && slash.back()->name=="/exit");
+    assert(kalwer::matching_commands("/S").front()->name=="/settings");
+    assert(kalwer::matching_commands("/file").front()->name=="/file");
+    assert(kalwer::matching_commands("/files").front()->name=="/files");
+    for (const auto& command : kalwer::commands) {
+        const auto exact=kalwer::matching_commands(std::string(command.name),true);
+        assert(!exact.empty() && exact.front()==&command);
+    }
     assert(kalwer::matching_commands("/kar").front()->name=="/kar");
     assert(kalwer::matching_commands("/config").front()->name=="/config");
     assert(kalwer::matching_commands("/kar-import C:\\art.karp").front()->name=="/kar-import");
