@@ -164,9 +164,16 @@ GtkWidget* make_button(const char* label, const Mode* mode = nullptr) {
     gtk_widget_set_halign(box,GTK_ALIGN_CENTER);
     gtk_container_add(GTK_CONTAINER(button),box);
     atk_object_set_name(gtk_widget_get_accessible(button),label);
-    static auto* style = [] {
+    auto* style = [] {
         auto* css=gtk_css_provider_new();
         gtk_css_provider_load_from_data(css,
+            kalwer::appearance.press() ?
+            ".availability-choice {background:#092c1a;color:#f4f1d9;border:1px solid #216c41;"
+            "border-radius:0;box-shadow:none;padding:5px 8px;font:bold 11px 'IBM Plex Mono';min-height:22px;}"
+            ".availability-choice:focus {border-color:#86ee76;}"
+            ".availability-choice.current {background:#86ee76;color:#031c10;}"
+            ".availability-choice:hover {background:#f4f1d9;color:#031c10;}"
+            ".availability-choice:disabled {color:#abcbab;}" :
             ".availability-choice { background: #122a20; background-image: none; color: #e2f6e8;"
             "border: 1px solid #365a49; border-radius: 5px; box-shadow: none; padding: 5px 8px;"
             "font: 11px 'JetBrains Mono'; min-height: 22px; }"
@@ -178,6 +185,7 @@ GtkWidget* make_button(const char* label, const Mode* mode = nullptr) {
     }();
     gtk_style_context_add_provider(gtk_widget_get_style_context(button),GTK_STYLE_PROVIDER(style),
                                    GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+    g_object_unref(style);
     return button;
 }
 

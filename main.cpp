@@ -75,6 +75,45 @@ struct SignalPaint {
     }
 };
 
+// Printed keys use the same local coordinates at every scroll offset.
+void press_key(cairo_t* cr, double x, double y, double w, double h, bool mast, bool ghost=false) {
+    cairo_save(cr);
+    cairo_translate(cr,x,y);
+    cairo_move_to(cr,0,0); cairo_line_to(cr,w-12,0); cairo_line_to(cr,w,12);
+    cairo_line_to(cr,w,h); cairo_line_to(cr,12,h); cairo_line_to(cr,0,h-12);
+    cairo_close_path(cr);
+    SignalPaint paint{cr};
+    paint.source(0x092c1a, ghost ? .1f : 1.f);
+    cairo_fill_preserve(cr);
+    paint.source(mast ? 0x86ee76 : 0x216c41);
+    cairo_set_line_width(cr,1);
+    cairo_stroke_preserve(cr);
+    cairo_clip(cr);
+    constexpr int order[]={0,4,2,6,1,5,3,7};
+    const int width=mast ? 208 : 106;
+    const int height=mast ? 14 : int(h);
+    paint.source(mast ? 0x86ee76 : 0x216c41);
+    for(int j=0;j<height;++j) for(int i=0;i<width;++i) {
+        const int density=(mast ? 6 : 4)*i/width;
+        if(order[(i+j)%8]<density) cairo_rectangle(cr,w-width+i,j,1,1);
+    }
+    cairo_fill(cr);
+    if(mast) {
+        for(int i=0;i<3;i++) {
+            double a=8+i*9;
+            cairo_move_to(cr,a,43); cairo_line_to(cr,a+10,21);
+            cairo_line_to(cr,a+17,21); cairo_line_to(cr,a+7,43);
+            cairo_close_path(cr);
+        }
+        cairo_fill(cr);
+        paint(22,h-2,128,2,0x86ee76);
+    } else {
+        paint(w-39,14,34,30,0x031c10);
+        paint(0,0,3,15,0x216c41);
+    }
+    cairo_restore(cr);
+}
+
 constexpr int kWindowWidth = 650;
 constexpr int kWindowHeight = 632;
 constexpr double kBarOutline = 2.0;
@@ -94,9 +133,9 @@ constexpr int kQueryLimit = 512;
 constexpr int kOutputWidth = 320;
 constexpr int kOutputHeight = 378;
 #ifdef KALWER_LOCAL_BUILD
-constexpr const char* kKalwerVersion = "0.13.14+local.1";
+constexpr const char* kKalwerVersion = "0.13.15+local.1";
 #else
-constexpr const char* kKalwerVersion = "0.13.14";
+constexpr const char* kKalwerVersion = "0.13.15";
 #endif
 constexpr const char* kLatestReleaseUrl =
     "https://github.com/aridlin/kalwer/releases/latest";
@@ -211,6 +250,7 @@ struct State {
     bool download_checking = false;
     bool startup_answered = false;
     GtkWidget* settings_startup = nullptr;
+    GtkWidget* settings_updates = nullptr;
     guint blur_source = 0;
     double notice_outline = kBarOutline;
     std::string notice_icon = "timer";
@@ -333,6 +373,7 @@ kalwer::UpdateStatus update_status;
 
 kalwer::UpdateBanner update_banner;
 std::atomic<bool> update_ready{false};
+std::atomic<bool> automatic_updates{true};
 std::string update_restart_path;
 void announce_update(const std::string& message) { update_status.set(message); }
 
@@ -496,6 +537,12 @@ void check_for_update(bool include_prereleases=false) {
                         static_cast<unsigned char>(bytes[18]) == 0x3e && bytes[19] == 0;
     g_free(actual_checksum);
     g_free(bytes);
+    if (!include_prereleases && !automatic_updates.load()) {
+        g_unlink(temporary.c_str());
+        attempt.complete("Automatic updates are off. Run /updates to check manually.");
+        g_free(curl);
+        return;
+    }
     if (!checksum_matches || !is_elf || g_chmod(temporary.c_str(), 0755) != 0 ||
         g_rename(temporary.c_str(), executable.c_str()) != 0) {
         g_unlink(temporary.c_str());
@@ -512,6 +559,10 @@ void check_for_update(bool include_prereleases=false) {
 
 std::atomic<bool> manual_update_requested{false};
 void request_update_check(bool include_prereleases=false) {
+    if (!include_prereleases && !automatic_updates.load()) {
+        update_status.set("Automatic updates are off. Run /updates to check manually.");
+        return;
+    }
 #ifdef KALWER_LOCAL_BUILD
     // Published releases may omit local features. Never replace this build silently.
     update_status.set("Local build with unpublished changes. Automatic replacement is paused. Install a published release manually after review.");
@@ -648,6 +699,8 @@ void load_settings() {
             state.download_server = kalwer::video_download::endpoint(server).value_or(kalwer::video_download::default_server);
             g_free(server);
         }
+        if (g_key_file_has_key(file, "launcher", "automatic_updates", nullptr))
+            automatic_updates = g_key_file_get_boolean(file, "launcher", "automatic_updates", nullptr);
         state.startup_answered = g_key_file_get_boolean(file, "launcher", "startup_answered", nullptr);
         state.hide_on_blur=g_key_file_get_boolean(file,"launcher","hide_on_focus_loss",nullptr);
         state.notice_wide=g_key_file_get_boolean(file,"notification","wide",nullptr);
@@ -683,6 +736,7 @@ void save_settings() {
     if (!state.download_server.empty())
         g_key_file_set_string(file, "downloads", "server", state.download_server.c_str());
     g_key_file_set_boolean(file,"launcher","hide_on_focus_loss",state.hide_on_blur);
+    g_key_file_set_boolean(file, "launcher", "automatic_updates", automatic_updates.load());
     g_key_file_set_boolean(file, "launcher", "startup_answered", state.startup_answered);
     g_key_file_set_boolean(file,"notification","wide",state.notice_wide);
     g_key_file_set_double(file,"notification","outline",state.notice_outline);
@@ -919,6 +973,8 @@ void draw_layout(cairo_t* cr, const std::string& text, double x, double y,
                  const std::vector<int>* highlighted = nullptr) {
     PangoLayout* layout = pango_cairo_create_layout(cr);
     PangoFontDescription* description = pango_font_description_from_string(font);
+    if (kalwer::appearance.press() && g_strcmp0(pango_font_description_get_family(description),"Archivo Black") != 0)
+        pango_font_description_set_family(description,"IBM Plex Mono");
     pango_layout_set_font_description(layout, description);
     pango_layout_set_text(layout, text.c_str(), -1);
 
@@ -929,7 +985,7 @@ void draw_layout(cairo_t* cr, const std::string& text, double x, double y,
             const std::size_t start = byte_offset_for_character(text, position);
             const std::size_t end = byte_offset_for_character(text, position + 1);
             const bool signal = kalwer::appearance.uses_signal_geometry();
-            PangoAttribute* foreground = signal
+            PangoAttribute* foreground = kalwer::appearance.press() ? pango_attr_foreground_new(134*257,238*257,118*257) : signal
                 ? pango_attr_foreground_new(255 * 257, 224 * 257, 138 * 257)
                 : pango_attr_foreground_new(158 * 257, 232 * 257, 180 * 257);
             foreground->start_index = static_cast<guint>(start);
@@ -954,6 +1010,8 @@ void draw_entry_contents(cairo_t* cr, const std::string& text) {
     PangoLayout* layout = pango_cairo_create_layout(cr);
     PangoFontDescription* description =
         pango_font_description_from_string("JetBrainsMono Nerd Font SemiBold 15");
+    if (kalwer::appearance.press() && g_strcmp0(pango_font_description_get_family(description),"Archivo Black") != 0)
+        pango_font_description_set_family(description,"IBM Plex Mono");
     pango_layout_set_font_description(layout, description);
     pango_layout_set_text(layout, placeholder ? "SEARCH THE VAULT" : text.c_str(), -1);
 
@@ -1031,7 +1089,9 @@ void draw_entry_contents(cairo_t* cr, const std::string& text) {
 void draw_search(cairo_t* cr) {
     namespace sg = kalwer::signal_geometry;
     const bool signal = kalwer::appearance.uses_signal_geometry();
-    if (signal) {
+    if (kalwer::appearance.press()) {
+        press_key(cr,kSearchX,kSearchY,kSearchWidth,search_height(),true,state.output_game);
+    } else if (signal) {
         sg::search(SignalPaint{cr}, kSearchX, kSearchY, kSearchWidth, search_height(),
                    state.output_game ? .08f : .98f);
         const double cx = kSearchX + sg::search_icon_width / 2;
@@ -1073,7 +1133,7 @@ void draw_search(cairo_t* cr) {
     }
 
     draw_layout(cr, "KALWER", signal ? 74 : 67, signal ? 14 : 17,
-                signal ? "sans-serif Heavy 9" : "JetBrainsMono Nerd Font Bold 7.5",
+                kalwer::appearance.press() ? "Archivo Black 10" : signal ? "sans-serif Heavy 9" : "JetBrainsMono Nerd Font Bold 7.5",
                 signal ? .078 : .30, signal ? .059 : .68, signal ? .071 : .47);
     const bool completing = !state.completion_candidates.empty();
     const std::string help = completing
@@ -1089,7 +1149,7 @@ void draw_results(cairo_t* cr) {
     // surface, so the shader cuts the panel through the same dots as its rows.
     const bool signal = kalwer::appearance.uses_signal_geometry();
     rounded_rectangle(cr, kSearchX, results_y() - 6, kSearchWidth,
-                      kWindowHeight - results_y() - 4, signal ? 0 : 12);
+                      kWindowHeight - results_y() - 4, (signal || kalwer::appearance.press()) ? 0 : 12);
     theme_source_rgba(cr, 0.0, 0.075, 0.043, 0.88);
     cairo_fill(cr);
 
@@ -1106,7 +1166,9 @@ void draw_results(cairo_t* cr) {
         const double display_row = index - state.scroll_visual;
         const double y = results_y() + display_row * kRowPitch;
         // Selection is composited over this texture at the animated row position.
-        if (signal) {
+        if (kalwer::appearance.press()) {
+            press_key(cr,kResultX,y,kResultWidth,kRowHeight,false);
+        } else if (signal) {
             kalwer::signal_geometry::row(SignalPaint{cr}, kResultX, y, kResultWidth, kRowHeight);
         } else {
             rounded_rectangle(cr, kResultX, y, kResultWidth, kRowHeight, 10);
@@ -1186,8 +1248,13 @@ void repaint_finished_surface() {
     draw_results(cr);
     cairo_restore(cr);
     if (update_banner.visible()) {
-        rounded_rectangle(cr, 15, 5, 620, 28, 6);
+        rounded_rectangle(cr, 15, 5, 620, 28, kalwer::appearance.press() ? 0 : 6);
         theme_source_rgba(cr, 0.04, 0.22, 0.12, 0.98); cairo_fill(cr);
+        if (kalwer::appearance.press()) {
+            const SignalPaint paint{cr};
+            paint(15,5,4,28,0x86ee76);
+            for (int x=537;x<628;x+=5) paint(x,11,2,16,0x216c41);
+        }
         draw_layout(cr, std::string("Updated to v") + kKalwerVersion, 29, 11,
                     "JetBrainsMono Nerd Font SemiBold 10", 0.68, 0.94, 0.76);
     }
@@ -1258,6 +1325,7 @@ bool initialize_gl() {
         uniform vec2 logical_size;
         uniform float opening;
         uniform float selection_y;
+        uniform int press;
         uniform int has_results;
         uniform int closing;
         uniform int backdrop_mode;
@@ -1298,7 +1366,15 @@ bool initialize_gl() {
                 ui+=vec4(dots*.8,.8)*(1.-ui.a)*panel_mask;
             }
 
-            if (has_results != 0 && signal_cream.a > .5) {
+            if (has_results != 0 && press != 0) {
+                vec2 q = point - vec2(25.,selection_y);
+                vec2 d = min(q, vec2(600.,58.)-q);
+                float edge = min(min(d.x,d.y), (min(q.x+58.-q.y,600.-q.x+q.y)-12.)*.707);
+                if (edge >= 0.) {
+                    float a = edge < 1.6 || q.x < 5. ? 1. : .065;
+                    ui = mix(ui,vec4(theme_accent,1.),a);
+                }
+            } else if (has_results != 0 && signal_cream.a > .5) {
                 float x = point.x - 25.0;
                 float y = point.y - selection_y;
                 float inside = step(0.0, x) * (1.0 - step(600.0, x))
@@ -1486,6 +1562,7 @@ gboolean on_render(GtkGLArea* area, GdkGLContext*, gpointer) {
     glUniform1i(glGetUniformLocation(state.gl_program,"keep_halftone"),kalwer::appearance.keep_halftone);
     unsigned accent=kalwer::themes[kalwer::appearance.theme].accent;
     glUniform3f(glGetUniformLocation(state.gl_program,"theme_accent"),((accent>>16)&255)/255.f,((accent>>8)&255)/255.f,(accent&255)/255.f);
+    glUniform1i(glGetUniformLocation(state.gl_program,"press"), kalwer::appearance.press());
     constexpr auto cream = kalwer::signal_geometry::cream;
     glUniform4f(glGetUniformLocation(state.gl_program, "signal_cream"),
                 (cream >> 16) / 255.f, ((cream >> 8) & 255) / 255.f, (cream & 255) / 255.f,
@@ -1845,10 +1922,10 @@ void show(GSocketConnection* peer, const char* prompt) {
     const char* label = !*prompt || g_str_has_prefix(prompt, "[sudo] password for ") ? "Password" : prompt;
     atk_object_set_name(gtk_widget_get_accessible(password), label);
     auto* css = gtk_css_provider_new();
-    gtk_css_provider_load_from_data(css,
+    gtk_css_provider_load_from_data(css,kalwer::theme_css(
         "entry { background: transparent; color: #cfe3d2; border: 0; box-shadow: none; "
         "padding: 0; min-height: 18px; font-family: 'JetBrains Mono', monospace; font-size: 14px; "
-        "letter-spacing: 4px; }", -1, nullptr);
+        "letter-spacing: 4px; }").c_str(), -1, nullptr);
     gtk_style_context_add_provider(gtk_widget_get_style_context(password), GTK_STYLE_PROVIDER(css),
                                    GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
     g_object_unref(css);
@@ -2247,7 +2324,14 @@ gboolean on_output_draw(GtkWidget* widget, cairo_t* cr, gpointer) {
         } else {
             cairo_fill_preserve(cr);
         }
-        if (signal) {
+        if (kalwer::appearance.press()) {
+            cairo_new_path(cr);
+            const SignalPaint paint{cr};
+            paint(line_start,hinge_y,width-line_start-8,2,0x86ee76);
+            paint(line_start,hinge_y,2,height,0x86ee76);
+            paint(width-9,hinge_y,1,height,0x216c41);
+            paint(line_start,hinge_y+height-1,width-line_start-8,1,0x216c41);
+        } else if (signal) {
             cairo_new_path(cr);
             kalwer::signal_geometry::popup(SignalPaint{cr}, line_start, hinge_y,
                                            width - line_start - 8, height);
@@ -2591,13 +2675,13 @@ void open_popup(const kalwer::PopupDocument& document, const std::string& sessio
     } else if (terminal) {
     state.output_terminal = vte_terminal_new();
     PangoFontDescription* font =
-        pango_font_description_from_string("JetBrainsMono Nerd Font 9");
+        pango_font_description_from_string(kalwer::appearance.press() ? "IBM Plex Mono 9" : "JetBrainsMono Nerd Font 9");
     vte_terminal_set_font(VTE_TERMINAL(state.output_terminal), font);
     pango_font_description_free(font);
     const bool signal = kalwer::appearance.uses_signal_geometry();
-    const GdkRGBA foreground = signal ? GdkRGBA{249 / 255., 241 / 255., 235 / 255., 1}
+    const GdkRGBA foreground = kalwer::appearance.press() ? GdkRGBA{244/255.,241/255.,217/255.,1} : signal ? GdkRGBA{249 / 255., 241 / 255., 235 / 255., 1}
                                      : GdkRGBA{.81, .89, .82, 1};
-    const GdkRGBA background = signal ? GdkRGBA{17 / 255., 17 / 255., 17 / 255., 1}
+    const GdkRGBA background = kalwer::appearance.press() ? GdkRGBA{3/255.,28/255.,16/255.,1} : signal ? GdkRGBA{17 / 255., 17 / 255., 17 / 255., 1}
                                      : GdkRGBA{0, .075, .043, 1};
     vte_terminal_set_colors(VTE_TERMINAL(state.output_terminal),
                             &foreground, &background, nullptr, 0);
@@ -3187,6 +3271,7 @@ gboolean poll_files(gpointer) {
 
 void clear_settings_widgets() {
     state.settings_startup = nullptr;
+    state.settings_updates = nullptr;
     state.settings_window = nullptr;
     state.settings_prompt_retention = nullptr;
     state.settings_popup_line = nullptr;
@@ -3208,6 +3293,7 @@ void save_settings_window(GtkButton*, gpointer) {
             else open_popup({"STARTUP", "Could not change the startup setting."});
         }
     }
+    automatic_updates = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(state.settings_updates));
     state.hide_on_blur=gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(state.settings_blur));
     state.notice_wide=gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(state.settings_notice_wide));
     state.notice_outline=gtk_spin_button_get_value(GTK_SPIN_BUTTON(state.settings_outline));
@@ -3229,6 +3315,7 @@ void save_settings_window(GtkButton*, gpointer) {
     kalwer::appearance.opacity=gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(state.settings_opacity));
     kalwer::appearance.scale=gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(state.settings_dither_scale));
     save_settings();
+    invalidate_finished();
     close_settings_window();
 }
 
@@ -3295,6 +3382,9 @@ void show_settings_window() {
     gtk_style_context_add_provider_for_screen(
         gtk_widget_get_screen(state.settings_window), GTK_STYLE_PROVIDER(css),
         GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+    g_signal_connect(state.settings_window, "destroy", G_CALLBACK(+[](GtkWidget* widget,gpointer provider) {
+        gtk_style_context_remove_provider_for_screen(gtk_widget_get_screen(widget),GTK_STYLE_PROVIDER(provider));
+    }),css);
     g_object_unref(css);
 
     GtkWidget* outer = gtk_box_new(GTK_ORIENTATION_VERTICAL, 14);
@@ -3337,7 +3427,7 @@ void show_settings_window() {
     state.settings_opacity=settings_spin(kalwer::appearance.opacity,30,95,1,5);
     state.settings_dither_scale=settings_spin(kalwer::appearance.scale,1,8,1,1);
     add_settings_row(grid,4,"KALWER DITHER","Live app backdrop on Hyprland",state.settings_dither);
-    add_settings_row(grid,5,"COLOR THEME","Shared across launcher and games",state.settings_theme);
+    add_settings_row(grid,5,"COLOR THEME","Launcher, popups and games",state.settings_theme);
     add_settings_row(grid,6,"SURFACE OPACITY","Percent (30-95)",state.settings_opacity);
     add_settings_row(grid,7,"DITHER PIXEL SIZE","Logical pixels (1-8)",state.settings_dither_scale);
     state.settings_popup_dither=gtk_combo_box_text_new();
@@ -3369,6 +3459,9 @@ void show_settings_window() {
     add_settings_row(grid, 16, "START AT SIGN-IN",
                      managed_startup ? "Managed by the Kalwer user service" : "Launch Kalwer in the background",
                      state.settings_startup);
+    state.settings_updates = gtk_check_button_new();
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(state.settings_updates),automatic_updates.load());
+    add_settings_row(grid,17,"AUTOMATIC UPDATES","Stable releases only. Use /updates for manual checks.",state.settings_updates);
     auto* scroll=gtk_scrolled_window_new(nullptr,nullptr);gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll),GTK_POLICY_NEVER,GTK_POLICY_AUTOMATIC);
     gtk_widget_set_size_request(scroll,-1,400);gtk_container_add(GTK_CONTAINER(scroll),grid_widget);gtk_box_pack_start(GTK_BOX(outer),scroll,TRUE,TRUE,0);
     GtkWidget* config_hint=gtk_label_new("/config-save and /config-load save and restore your preset");

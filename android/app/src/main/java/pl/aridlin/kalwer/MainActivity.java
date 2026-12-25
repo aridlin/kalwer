@@ -407,7 +407,11 @@ public final class MainActivity extends Activity {
         TextView brand = text("KALWER", signal ? 17 : 14, signal ? SignalDrawable.INK : GREEN);
         if (!signal) brand.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         brand.setLetterSpacing(signal ? -.03f : .16f);
-        if (!signal) {
+        if (Appearance.theme == Appearance.DITHER_PRESS) {
+            brand.setBackground(new PressDrawable(SignalDrawable.Surface.MASTHEAD, density));
+            brand.setPadding(dp(44), 0, 0, 0);
+            brand.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        } else if (!signal) {
             GradientDrawable headerShade = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
                     new int[]{Appearance.tint(0x9b0a1c12), Color.TRANSPARENT});
             headerShade.setCornerRadius(dp(18));
@@ -427,7 +431,9 @@ public final class MainActivity extends Activity {
         LinearLayout search = new LinearLayout(this);
         searchPanel = search;
         search.setGravity(Gravity.CENTER_VERTICAL);
-        search.setBackground(signal ? new SignalDrawable(SignalDrawable.Surface.SEARCH, density)
+        search.setBackground(Appearance.theme == Appearance.DITHER_PRESS
+                ? new PressDrawable(SignalDrawable.Surface.SEARCH, getResources().getDisplayMetrics().density)
+                : signal ? new SignalDrawable(SignalDrawable.Surface.SEARCH, density)
                 : panel(0xd9001b0f, GREEN).anchor(search));
         if (!signal) {
             View magnifier = new View(this) {
@@ -834,6 +840,8 @@ public final class MainActivity extends Activity {
         addCheck(box,"Keep popup halftone with the selected dither",Appearance.popupHalftone,value->{Appearance.popupHalftone=value;prefs.edit().putBoolean("popup_keep_halftone",value).apply();});
         addCheck(box,"Black-and-white backdrop (Threshold is always B/W)",Appearance.bw,value->{Appearance.bw=value;prefs.edit().putBoolean("backdrop_bw",value).apply();});
         addCheck(box,"Keep Kalwer halftone with the selected dither",Appearance.keepHalftone,value->{Appearance.keepHalftone=value;prefs.edit().putBoolean("keep_halftone",value).apply();root.refresh();});
+        addCheck(box, "Automatic updates", prefs.getBoolean("automatic_updates", true),
+                value -> prefs.edit().putBoolean("automatic_updates", value).apply());
         addChoice(box,"Color theme",Appearance.THEMES,Appearance.theme,index->{Appearance.theme=index;prefs.edit().putInt("theme",index).apply();applyPalette();root.refresh();adapter.notifyDataSetChanged();});
         addChoice(box,"Dither pixel size",new String[]{"1","2","3","4","5","6","7","8"},Appearance.scale-1,index->{Appearance.scale=index+1;prefs.edit().putInt("dither_scale",index+1).apply();});
         box.addView(button("REFRESH BACKDROP","Take a new backdrop snapshot",()->{if(dialog[0]!=null)dialog[0].dismiss();requestBackdrop();}));
@@ -1015,9 +1023,13 @@ public final class MainActivity extends Activity {
         Row() {
             boolean signal = Appearance.theme == Appearance.SIGNAL_GEOMETRY;
             float density = getResources().getDisplayMetrics().density;
-            selectedBackground = signal ? new SignalDrawable(SignalDrawable.Surface.SELECTED_ROW, density)
+            selectedBackground = Appearance.theme == Appearance.DITHER_PRESS
+                ? new PressDrawable(SignalDrawable.Surface.SELECTED_ROW, getResources().getDisplayMetrics().density)
+                : signal ? new SignalDrawable(SignalDrawable.Surface.SELECTED_ROW, density)
                     : panel(0xee123e28, 0xbb79d394).anchor(row);
-            normalBackground = signal ? new SignalDrawable(SignalDrawable.Surface.ROW, density)
+            normalBackground = Appearance.theme == Appearance.DITHER_PRESS
+                ? new PressDrawable(SignalDrawable.Surface.ROW, getResources().getDisplayMetrics().density)
+                : signal ? new SignalDrawable(SignalDrawable.Surface.ROW, density)
                     : panel(0xac0d2016, 0x284ead78).anchor(row);
             row.setTag(this);
             row.setGravity(Gravity.CENTER_VERTICAL);
@@ -1060,7 +1072,9 @@ public final class MainActivity extends Activity {
         boolean signal = Appearance.theme == Appearance.SIGNAL_GEOMETRY;
         TextView view = text(label, label.length() > 2 ? 12 : 23, signal ? Appearance.SIGNAL_CREAM : GREEN);
         view.setGravity(Gravity.CENTER); view.setContentDescription(description);
-        Drawable face = signal ? new SignalDrawable(SignalDrawable.Surface.BUTTON,
+        Drawable face = Appearance.theme == Appearance.DITHER_PRESS
+                ? new PressDrawable(SignalDrawable.Surface.BUTTON, getResources().getDisplayMetrics().density)
+                : signal ? new SignalDrawable(SignalDrawable.Surface.BUTTON,
                 getResources().getDisplayMetrics().density) : null;
         view.setBackground(new RippleDrawable(ColorStateList.valueOf(signal ? 0x44ef5148 : 0x4479d394),
                 face, panel(Color.WHITE, Color.TRANSPARENT)));

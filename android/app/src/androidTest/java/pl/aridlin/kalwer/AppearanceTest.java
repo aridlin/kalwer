@@ -9,6 +9,16 @@ public final class AppearanceTest extends AndroidTestCase {
         Appearance.importConfig(prefs,config);assertEquals(123,prefs.getLong("koins",0));assertEquals(1,Appearance.mode);assertEquals(2,Appearance.theme);
         prefs.edit().clear().commit();Appearance.mode=Appearance.theme=0;
     }
+    public void testPressPalette() {
+        int previous = Appearance.theme;
+        try {
+            Appearance.theme = Appearance.DITHER_PRESS;
+            assertEquals("Dither Press", Appearance.THEMES[Appearance.theme]);
+            assertEquals(0x80031c10, Appearance.tint(0x8000130b));
+            assertEquals(0xff86ee76, Appearance.tint(0xff4cad78));
+            assertEquals(0xfff4f1d9, Appearance.tint(0xffcfe3d2));
+        } finally { Appearance.theme = previous; }
+    }
     public void testGpuSnapshotDithers() {
         int[] colors=new int[32*32];for(int i=0;i<colors.length;i++){int v=i%32*8;colors[i]=0xff000000|v<<16|v<<8|v;}
         Bitmap input=Bitmap.createBitmap(colors,32,32,Bitmap.Config.ARGB_8888);

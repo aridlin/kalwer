@@ -634,3 +634,19 @@ ordering. `&favorites` and `&favourites` show saved favorites. Windows retains
 Everything search, Windows application activation and native administrator
 elevation. Fred remains an optional local module built with your own reference;
 external desktop companions such as MALCIP retain their own installation requirements.
+
+### Desktop appearance and updates
+
+Open `/settings` and choose **Dither Press** under **Color theme** on
+Linux or Windows. The search bar and results use clipped corners,
+diagonal patterns and a green selection rail. On Linux, install IBM Plex
+Mono and Archivo Black for the intended typography.
+
+New Windows profiles start with the **Windows** theme. It uses Segoe UI,
+rounded surfaces and a selection marker based on your Windows accent.
+It follows the app light or dark preference and adjusts unusually light
+or dark accents for contrast. Existing theme choices are preserved.
+
+**Automatic updates** is on by default for desktop releases. Switch it
+off to stop the startup and hourly checks. You can still run `/updates`
+to check for and install updates manually, including eligible prereleases.

@@ -92,7 +92,7 @@ constexpr UINT kCommandChangedMessage = WM_APP + 42;
 constexpr UINT kCloseAdminPopupMessage = WM_APP + 45;
 constexpr wchar_t kAdminWindowTitle[] = L"Kalwer Administrator PTY";
 constexpr float kCloseDurationMs = 280.0f;
-constexpr wchar_t kKalwerVersion[] = L"0.13.14";
+constexpr wchar_t kKalwerVersion[] = L"0.13.15";
 constexpr wchar_t kLatestReleaseUrl[] =
     L"https://github.com/aridlin/kalwer/releases/latest";
 
@@ -308,6 +308,7 @@ bool updated_on_launch = false;
 std::wstring elevated_command;
 std::atomic<bool> update_failed_on_launch{false};
 std::atomic<bool> update_ready{false};
+std::atomic<bool> automatic_updates{true};
 void announce_update(const std::string& message) { update_status.set(message); }
 
 void check_for_update(bool include_prereleases=false) {
@@ -402,6 +403,11 @@ void check_for_update(bool include_prereleases=false) {
             return;
         }
     }
+    if (!include_prereleases && !automatic_updates.load()) {
+        std::filesystem::remove(partial, error);
+        attempt.complete("Automatic updates are off. Run /updates to check manually.");
+        return;
+    }
     if (!MoveFileExW(partial.c_str(), pending.c_str(),
                      MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         std::filesystem::remove(partial, error);
@@ -414,6 +420,10 @@ void check_for_update(bool include_prereleases=false) {
 
 std::atomic<bool> manual_update_requested{false};
 void request_update_check(bool include_prereleases=false) {
+    if (!include_prereleases && !automatic_updates.load()) {
+        update_status.set("Automatic updates are off. Run /updates to check manually.");
+        return;
+    }
     const auto retry=local_data_directory()/L"check-prereleases-once";
     std::error_code error;
     if(std::filesystem::remove(retry,error))include_prereleases=true;
@@ -893,6 +903,31 @@ std::uint32_t bounded_unsigned(const std::string& value, std::uint32_t fallback,
     }
 }
 
+// Match the app preference, which can differ from the taskbar preference.
+// DWM returns ARGB. GetSysColor returns COLORREF, with red in the low byte.
+void refresh_windows_palette() {
+    DWORD light=1, size=sizeof(light), argb=0;
+    BOOL opaque=FALSE;
+    if(RegGetValueW(HKEY_CURRENT_USER,L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                    L"AppsUseLightTheme",RRF_RT_REG_DWORD,nullptr,&light,&size)!=ERROR_SUCCESS) light=1;
+    if(FAILED(DwmGetColorizationColor(&argb,&opaque))) {
+        const auto color=GetSysColor(COLOR_HIGHLIGHT);
+        argb=(unsigned(GetRValue(color))<<16)|(unsigned(GetGValue(color))<<8)|GetBValue(color);
+    }
+    unsigned r=(argb>>16)&255, g=(argb>>8)&255, b=argb&255;
+    // Keep an unusually pale or dark user accent legible against the panel.
+    auto luminance=[&] {
+        auto linear=[](unsigned n){double v=n/255.;return v<=.04045?v/12.92:std::pow((v+.055)/1.055,2.4);};
+        return .2126*linear(r)+.7152*linear(g)+.0722*linear(b);
+    };
+    for(int i=0;i<24 && (light?luminance()>.15:luminance()<.32);++i) {
+        auto shift=[&](unsigned c){return light?c*9/10:c+(255-c)/10;};
+        r=shift(r);g=shift(g);b=shift(b);
+    }
+    kalwer::themes[kalwer::windows_theme]={"Windows",light?0xf3f3f3u:0x202020u,
+                                           (r<<16)|(g<<8)|b,light?0x1a1a1au:0xf5f5f5u};
+}
+
 void load_settings() {
     kalwer::game_assets::hash=[](const std::vector<unsigned char>& bytes){return sha256_hex(bytes);};
     kalwer::game_assets::download=[](const std::string& url,const std::filesystem::path& target){
@@ -910,6 +945,8 @@ void load_settings() {
         }return true;
     };
 
+    refresh_windows_palette();
+    kalwer::appearance.theme=kalwer::windows_theme;
     kalwer::appearance.directory=local_data_directory();kalwer::appearance.load();
     kalwer::wallet.path=local_data_directory()/L"koins-v1";kalwer::wallet.load();
     std::ifstream input(local_data_directory() / L"settings-v1.ini", std::ios::binary);
@@ -921,6 +958,8 @@ void load_settings() {
         const std::string value = line.substr(separator + 1);
         if (key == "download_server") {
             download_server = kalwer::video_download::endpoint(value).value_or(kalwer::video_download::default_server);
+        } else if (key == "automatic_updates") {
+            automatic_updates = value != "0";
         } else if (key == "startup_answered") {
             startup_answered = value == "1";
         } else if (key == "prompt_retention_ms") {
@@ -935,7 +974,10 @@ void load_settings() {
     }
 }
 
+HRESULT refresh_text_formats();
 void save_settings() {
+    static int last_font_theme=-1;
+    if (last_font_theme!=kalwer::appearance.theme && SUCCEEDED(refresh_text_formats())) last_font_theme=kalwer::appearance.theme;
     kalwer::appearance.save();
     const auto directory = local_data_directory();
     std::error_code error;
@@ -946,6 +988,7 @@ void save_settings() {
            << "popup_expand_ms=" << state.popup_expand_ms << '\n'
            << "output_close_ms=" << state.output_close_ms << '\n'
            << "download_server=" << download_server << '\n'
+           << "automatic_updates=" << automatic_updates.load() << '\n'
            << "startup_answered=" << startup_answered << '\n';
 }
 
@@ -1253,6 +1296,7 @@ void adjust_setting(int direction) {
         case 9: kalwer::appearance.popup_mode=(kalwer::appearance.popup_mode+direction+6)%6;break;
         case 10: kalwer::appearance.bw=!kalwer::appearance.bw;break;
         case 11: kalwer::appearance.keep_halftone=!kalwer::appearance.keep_halftone;break;
+        case 13: automatic_updates = !automatic_updates.load(); break;
         case 12: kalwer::appearance.popup_keep_halftone=!kalwer::appearance.popup_keep_halftone;break;
         case 8: kalwer::appearance.scale=std::clamp(kalwer::appearance.scale+direction,1,8);break;
         default:
@@ -1851,15 +1895,16 @@ const wchar_t* settings_titles[] = {
     L"Start Kalwer at sign-in", L"Prompt retention", L"Popup line animation",
     L"Popup expansion animation", L"Command auto-close", L"Kalwer dither",
     L"Color theme", L"Surface opacity", L"Dither dot size", L"Popup dither",
-    L"Black-and-white backdrop", L"Keep Kalwer halftone", L"Keep popup halftone"
+    L"Black-and-white backdrop", L"Keep Kalwer halftone", L"Keep popup halftone",
+    L"Automatic updates (stable releases)"
 };
 HFONT settings_font=nullptr;
 void refresh_settings_controls() {
     if(!state.settings_window) return;
-    for(int row=0;row<13;++row) {
+    for(int row=0;row<14;++row) {
         HWND control=GetDlgItem(state.settings_window,200+row);
         if(row==0 || row>=10) {
-            bool value=row==0?autostart_enabled():row==10?kalwer::appearance.bw:row==11?kalwer::appearance.keep_halftone:kalwer::appearance.popup_keep_halftone;
+            bool value=row==0?autostart_enabled():row==10?kalwer::appearance.bw:row==11?kalwer::appearance.keep_halftone:row==12?kalwer::appearance.popup_keep_halftone:automatic_updates.load();
             SendMessageW(control,BM_SETCHECK,value?BST_CHECKED:BST_UNCHECKED,0);
         } else if(row==5 || row==6 || row==9) {
             SendMessageW(control,CB_SETCURSEL,row==5?kalwer::appearance.mode:row==6?kalwer::appearance.theme:kalwer::appearance.popup_mode,0);
@@ -1875,7 +1920,7 @@ LRESULT CALLBACK settings_window_proc(HWND window,UINT message,WPARAM wparam,LPA
         case WM_COMMAND: {
             int id=LOWORD(wparam),row=id%100;
             if(id==IDOK || id==IDCANCEL) { DestroyWindow(window); return 0; }
-            if(row<13 && id>=200 && id<500) {
+            if(row<14 && id>=200 && id<500) {
                 if((row==5 || row==6 || row==9) && HIWORD(wparam)==CBN_SELCHANGE) {
                     int choice=static_cast<int>(SendMessageW(reinterpret_cast<HWND>(lparam),CB_GETCURSEL,0,0));
                     const int count = static_cast<int>(row == 6 ? kalwer::themes.size() : kalwer::dithers.size());
@@ -1924,8 +1969,8 @@ void open_settings_popup() {
         SendMessageW(control,WM_SETFONT,reinterpret_cast<WPARAM>(settings_font),TRUE); return control;
     };
     add(L"STATIC",L"Changes are saved automatically.",0,22,16,560,26,0);
-    for(int row=0;row<13;++row) {
-        int y=52+row*38;
+    for(int row=0;row<14;++row) {
+        int y=48+row*35;
         if(row==0 || row>=10) {
             add(L"BUTTON",settings_titles[row],BS_AUTOCHECKBOX|WS_TABSTOP,22,y,555,30,200+row);
         } else {
@@ -2274,7 +2319,18 @@ float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
     }
     float2 pixel_position = uv * logical_size;
 
-    if (has_results != 0 && signal_cream.a > .5) {
+    if (has_results != 0 && signal_cream.a < -1.5) {
+        float2 centerWin = float2(325.,selection_y+29.);
+        float sd = rounded_box(pixel_position,centerWin,float2(300.,29.),6.);
+        float mark = rounded_box(pixel_position,centerWin-float2(298.,0.),float2(2.,14.),2.);
+        float weight = max(.13*(1.-smoothstep(-.5,.5,sd)),1.-smoothstep(-.5,.5,mark));
+        ui=lerp(ui,float4(theme_accent.rgb,1.),weight);
+    } else if (has_results != 0 && signal_cream.a < -.5) {
+        float2 q = pixel_position - float2(25.,selection_y);
+        float2 d = min(q,float2(600.,58.)-q);
+        float edge = min(min(d.x,d.y), (min(q.x+58.-q.y,600.-q.x+q.y)-10.)*.707);
+        if (edge >= 0.) ui=lerp(ui,float4(theme_accent.rgb,1.),edge<1.6 || q.x<5. ? 1. : .065);
+    } else if (has_results != 0 && signal_cream.a > .5) {
         float x = pixel_position.x - 25.0;
         float y = pixel_position.y - selection_y;
         float inside = step(0.0, x) * (1.0 - step(600.0, x))
@@ -2335,6 +2391,13 @@ float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
         : 1.0 - smoothstep(reveal_front - 2.0, reveal_front + 2.0, pixel_position.y);
     if(padding.x>0.5 && theme_accent.a<.5) coverage=1;
     if(padding.y>0) coverage=1;
+    if (signal_cream.a < -1.5) {
+        // Windows uses a short smooth fade below the selectable rows.
+        // The red channel carries the bottom edge including multiline and banner offsets.
+        float edge = signal_cream.r;
+        coverage = has_results != 0 && pixel_position.x < 650.
+            ? 1. - smoothstep(edge, edge + 17., pixel_position.y) : 1.;
+    }
     return ui * (coverage * reveal);
 })hlsl";
 
@@ -2366,26 +2429,34 @@ HRESULT create_device_independent_resources() {
         L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL,
         DWRITE_FONT_STRETCH_NORMAL, 16.0f, L"en-US", render.signal_heading.GetAddressOf());
     if (FAILED(result)) return result;
-    const wchar_t* family = L"JetBrainsMono Nerd Font";
+    return refresh_text_formats();
+}
+
+HRESULT refresh_text_formats() {
+    auto& render=state.render;
+    if (!render.write_factory) return E_FAIL;
+    HRESULT result;
+    const wchar_t* family = kalwer::appearance.windows() ? L"Segoe UI" :
+                            kalwer::appearance.press() ? L"IBM Plex Mono" : L"JetBrainsMono Nerd Font";
     result = render.write_factory->CreateTextFormat(
         family, nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL,
-        DWRITE_FONT_STRETCH_NORMAL, 20.0f, L"en-US", render.input_format.GetAddressOf());
+        DWRITE_FONT_STRETCH_NORMAL, 20.0f, L"en-US", render.input_format.ReleaseAndGetAddressOf());
     if (FAILED(result)) return result;
     result = render.write_factory->CreateTextFormat(
         family, nullptr, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL,
-        DWRITE_FONT_STRETCH_NORMAL, 15.33f, L"en-US", render.title_format.GetAddressOf());
+        DWRITE_FONT_STRETCH_NORMAL, 15.33f, L"en-US", render.title_format.ReleaseAndGetAddressOf());
     if (FAILED(result)) return result;
     result = render.write_factory->CreateTextFormat(
         family, nullptr, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_STYLE_NORMAL,
-        DWRITE_FONT_STRETCH_NORMAL, 10.67f, L"en-US", render.subtitle_format.GetAddressOf());
+        DWRITE_FONT_STRETCH_NORMAL, 10.67f, L"en-US", render.subtitle_format.ReleaseAndGetAddressOf());
     if (FAILED(result)) return result;
     result = render.write_factory->CreateTextFormat(
         family, nullptr, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL,
-        DWRITE_FONT_STRETCH_NORMAL, 10.0f, L"en-US", render.tiny_format.GetAddressOf());
+        DWRITE_FONT_STRETCH_NORMAL, 10.0f, L"en-US", render.tiny_format.ReleaseAndGetAddressOf());
     if (FAILED(result)) return result;
     result = render.write_factory->CreateTextFormat(
-        family, nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-        DWRITE_FONT_STRETCH_NORMAL, 11.5f, L"en-US", render.terminal_format.GetAddressOf());
+        kalwer::appearance.windows()?L"Consolas":family, nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_FONT_STRETCH_NORMAL, 11.5f, L"en-US", render.terminal_format.ReleaseAndGetAddressOf());
     if (SUCCEEDED(result)) {
         render.terminal_format->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
     }
@@ -2856,11 +2927,53 @@ struct SignalPaint {
     }
 };
 
+// Cut the trailing corner and print the screen in the right gutter.
+void press_panel(RenderDevice& render, float x, float y, float w, float h, bool mast) {
+    const SignalPaint paint{render};
+    const auto edge = mast ? 0x86ee76u : 0x216c41u;
+    const float opacity = kalwer::appearance.mode ? kalwer::appearance.opacity / 100.f : 1.f;
+    paint(x,y+10,w,h-20,0x092c1a,opacity);
+    for(int i=0;i<10;++i) {
+        paint(x,y+i,w-10+i,1,0x092c1a,opacity);
+        paint(x+10-i,y+h-1-i,w-10+i,1,0x092c1a,opacity);
+        paint(x+w-11+i,y+i,2,1,edge);
+        paint(x+9-i,y+h-1-i,2,1,edge);
+    }
+    paint(x,y,w-10,1,edge); paint(x,y,1,h-10,edge);
+    paint(x+10,y+h-1,w-10,1,edge); paint(x+w-1,y+10,1,h-10,edge);
+    render.brush->SetColor(signal_color(edge));
+    const int extent = mast ? 192 : 82;
+    for(int i=0;i<extent;i+=4) {
+        const float u=x+w-12-i, v=y+(mast?1: h-14);
+        render.d2d_context->DrawLine(D2D1::Point2F(u,v), D2D1::Point2F(u-12,v+12),
+                                     render.brush.Get(), i<extent/3 ? 2.f : 1.f);
+    }
+    if (mast) for(int i=0;i<3;i++) {
+        const float u=x+10+i*9;
+        render.d2d_context->DrawLine(D2D1::Point2F(u,y+43),D2D1::Point2F(u+10,y+21),render.brush.Get(),6.f);
+    }
+}
+
 void draw_search() {
     auto& render = state.render;
     namespace sg = kalwer::signal_geometry;
     const bool signal = kalwer::appearance.uses_signal_geometry();
-    if (signal) {
+    if (kalwer::appearance.windows()) {
+        const auto& palette=kalwer::themes[kalwer::windows_theme];
+        const SignalPaint paint{render};
+        const auto card=palette.background==0xf3f3f3 ? 0xffffffu : 0x303030u;
+        render.brush->SetColor(signal_color(card));
+        render.d2d_context->FillRoundedRectangle(
+            D2D1::RoundedRect(D2D1::RectF(kSearchX,kSearchY,kSearchX+kSearchWidth,kSearchY+search_height()),8,8),render.brush.Get());
+        paint(kSearchX+6,kSearchY+search_height()-2,kSearchWidth-12,2,palette.accent);
+        render.brush->SetColor(signal_color(palette.text));
+        render.d2d_context->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(39,43),8,8),render.brush.Get(),1.7f);
+        render.d2d_context->DrawLine(D2D1::Point2F(45,49),D2D1::Point2F(52,56),render.brush.Get(),1.7f);
+        draw_text(L"Kalwer",render.tiny_format.Get(),67,17,260,30,color(.46f,.67f,.52f));
+    } else if (kalwer::appearance.press()) {
+        press_panel(render,kSearchX,kSearchY,kSearchWidth,search_height(),true);
+        draw_text(L"KALWER",render.tiny_format.Get(),67,17,260,30,color(.30f,.68f,.47f));
+    } else if (signal) {
         const SignalPaint paint{render};
         sg::search(paint, kSearchX, kSearchY, kSearchWidth, search_height(), .98f);
         const float cx = kSearchX + sg::search_icon_width / 2;
@@ -2896,7 +3009,7 @@ void draw_search() {
 
     const std::wstring query = window_text(state.edit);
     if(input_extra_height>0)return; // Native multiline edit owns text, selection and IME.
-    const std::wstring display = query.empty() ? L"SEARCH THE VAULT" : query;
+    const std::wstring display = query.empty() ? (kalwer::appearance.windows() ? L"Search apps and commands" : L"SEARCH THE VAULT") : query;
     const D2D1_COLOR_F input_color = signal
         ? signal_color(query.empty() ? sg::muted : sg::paper)
         : query.empty() ? color(.46f, .67f, .52f) : color(.81f, .89f, .82f);
@@ -2974,7 +3087,7 @@ void draw_results() {
     auto& render = state.render;
     const bool signal = kalwer::appearance.uses_signal_geometry();
     fill_round(kSearchX, results_y() - 6, kSearchX + kSearchWidth,
-               kLogicalHeight - 4.0f, signal ? 0.f : 12.f, color(0.0f, 0.075f, 0.043f, 0.88f));
+               kLogicalHeight - 4.0f, (signal || kalwer::appearance.press()) ? 0.f : 12.f, color(0.0f, 0.075f, 0.043f, 0.88f));
     const int first_drawn = std::max(0, static_cast<int>(std::floor(state.scroll_visual)));
     const int visible_end = std::min(static_cast<int>(state.results.size()),
                                      static_cast<int>(std::ceil(state.scroll_visual)) +
@@ -2986,7 +3099,11 @@ void draw_results() {
         const AppEntry& result = state.results[static_cast<size_t>(index)];
         const float display_row = static_cast<float>(index) - state.scroll_visual;
         const float y = results_y() + display_row * kRowPitch + result_slide();
-        if (signal) {
+        if (kalwer::appearance.windows()) {
+            fill_round(kResultX,y,kResultX+kResultWidth,y+kRowHeight,6.f,color(.07f,.15f,.10f,1.f));
+        } else if (kalwer::appearance.press()) {
+            press_panel(render,kResultX,y,kResultWidth,kRowHeight,false);
+        } else if (signal) {
             kalwer::signal_geometry::row(SignalPaint{render}, kResultX, y, kResultWidth, kRowHeight);
         } else {
             fill_round(kResultX, y, kResultX + kResultWidth, y + kRowHeight, 11.0f,
@@ -3592,7 +3709,13 @@ void draw_command_popup() {
         render.d2d_context->FillRectangle(D2D1::RectF(panel_left,panel_top,panel_right,std::min(current_bottom,panel_top+50)),render.brush.Get());
     }
     const bool signal = kalwer::appearance.uses_signal_geometry();
-    if (signal) {
+    if (kalwer::appearance.press()) {
+        const SignalPaint paint{render};
+        paint(panel_left,panel_top,panel_right-panel_left,2,0x86ee76);
+        paint(panel_left,panel_top,2,current_bottom-panel_top,0x86ee76);
+        paint(panel_right-1,panel_top,1,current_bottom-panel_top,0x216c41);
+        paint(panel_left,current_bottom-1,panel_right-panel_left,1,0x216c41);
+    } else if (signal) {
         kalwer::signal_geometry::popup(SignalPaint{render}, panel_left, panel_top,
                                        panel_right - panel_left, current_bottom - panel_top);
     } else {
@@ -3786,7 +3909,8 @@ HRESULT render_frame() {
         state.closing ? 1 : 0,
         {has_backdrop?float(detached_popup()?kalwer::appearance.popup_mode:kalwer::appearance.mode)+(kalwer::appearance.bw?10.f:0.f):0.f,detached_popup()?kalwer::appearance.opacity/100.f:0.f},
         {((kalwer::themes[kalwer::appearance.theme].accent>>16)&255)/255.f,((kalwer::themes[kalwer::appearance.theme].accent>>8)&255)/255.f,(kalwer::themes[kalwer::appearance.theme].accent&255)/255.f,(detached_popup()?kalwer::appearance.popup_keep_halftone:kalwer::appearance.keep_halftone)?1.f:0.f},
-        {cream.r, cream.g, cream.b, kalwer::appearance.uses_signal_geometry() ? 1.f : 0.f},
+        {kalwer::appearance.windows() ? results_y() + update_banner.offset() + kSelectableResults * kRowPitch : cream.r,
+         cream.g, cream.b, kalwer::appearance.uses_signal_geometry() ? 1.f : kalwer::appearance.press() ? -1.f : kalwer::appearance.windows() ? -2.f : 0.f},
     };
     std::memcpy(mapped.pData, &parameters, sizeof(parameters));
     render.d3d_context->Unmap(render.constants.Get(), 0);
@@ -4461,6 +4585,13 @@ LRESULT CALLBACK edit_window_proc(HWND window, UINT message, WPARAM wparam, LPAR
 
 LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
     switch (message) {
+        case WM_DWMCOLORIZATIONCOLORCHANGED:
+        case WM_THEMECHANGED:
+        case WM_SETTINGCHANGE:
+        case WM_SYSCOLORCHANGE:
+            refresh_windows_palette();
+            if (kalwer::appearance.windows()) state.render_dirty=true;
+            break;
         case WM_CREATE: {
             state.edit = CreateWindowExW(0, L"EDIT", L"",
                 WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
@@ -4881,6 +5012,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     const int corner_preference = 1;
     DwmSetWindowAttribute(state.window, 33, &corner_preference, sizeof(corner_preference));
 
+    load_settings();
     HRESULT result = create_device_independent_resources();
     if (SUCCEEDED(result)) result = create_graphics_device();
     if (FAILED(result)) {
@@ -4890,7 +5022,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         return 1;
     }
     load_favorites();
-    load_settings();
     kalwer::live_backdrop.start();
     if (!elevated_command.empty()) {
         SetTimer(state.window, kTimerId, 16, nullptr);

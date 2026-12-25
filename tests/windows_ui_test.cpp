@@ -14,13 +14,18 @@ int main() {
     state.instance=GetModuleHandleW(nullptr);
     const auto directory=local_data_directory();
     assert(!std::filesystem::exists(directory));
-    kalwer::appearance.directory=directory;
+    load_settings();
+    assert(kalwer::appearance.windows() && automatic_updates.load());
+    kalwer::appearance.theme=7;
+    save_settings();
+    load_settings();
+    assert(kalwer::appearance.press()); // Never override a saved theme on upgrade.
     for(float scale:{1.f,1.5f,2.f}) {
         state.render.scale=scale;
         open_settings_popup();
         assert(state.settings_window && IsWindowVisible(state.settings_window));
         RECT client{};GetClientRect(state.settings_window,&client);
-        for(int row=0;row<13;++row) {
+        for(int row=0;row<14;++row) {
             HWND control=GetDlgItem(state.settings_window,200+row);
             assert(control);
             RECT bounds{};GetWindowRect(control,&bounds);
@@ -28,6 +33,14 @@ int main() {
             assert(bounds.top>=0 && bounds.bottom<=client.bottom && bounds.left>=0 && bounds.right<=client.right);
         }
         HWND same=state.settings_window;open_settings_popup();assert(state.settings_window==same);
+        assert(SendMessageW(GetDlgItem(same,206),CB_GETCURSEL,0,0)==7);
+        SendMessageW(GetDlgItem(same,213),BM_CLICK,0,0);
+        assert(!automatic_updates.load());
+        automatic_updates=true;
+        load_settings();
+        assert(!automatic_updates.load());
+        SendMessageW(GetDlgItem(same,213),BM_CLICK,0,0);
+        assert(automatic_updates.load());
         auto before=kalwer::appearance.bw;
         SendMessageW(GetDlgItem(same,210),BM_CLICK,0,0);
         assert(kalwer::appearance.bw!=before);

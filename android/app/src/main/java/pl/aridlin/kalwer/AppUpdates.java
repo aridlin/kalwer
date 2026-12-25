@@ -59,7 +59,7 @@ final class AppUpdates {
     void check(boolean manual){
         Context app=activity.getApplicationContext();SharedPreferences prefs=app.getSharedPreferences("kalwer",0);
         long age=System.currentTimeMillis()-prefs.getLong("update_check",0);
-        if(!manual && offered)return;
+        if(!manual && (offered || !prefs.getBoolean("automatic_updates",true)))return;
         if(!manual && !file(app).exists() && age>=0 && age<6*60*60*1000L)return;
         if(!busy.compareAndSet(false,true)){if(manual)Toast.makeText(activity,"Update check already running",Toast.LENGTH_SHORT).show();return;}
         prefs.edit().putLong("update_check",System.currentTimeMillis()).apply();
@@ -72,7 +72,7 @@ final class AppUpdates {
                 else{
                     target.delete();String current=app.getPackageManager().getPackageInfo(app.getPackageName(),0).versionName;
                     Release release=select(new JSONArray(fetch("https://api.github.com/repos/aridlin/kalwer/releases?per_page=100",2*1024*1024)),current,manual);
-                    if(release!=null){
+                    if(release!=null && (manual || prefs.getBoolean("automatic_updates",true))){
                         String expected=fetch(release.checksum,4096).trim().split("\\s+")[0];if(!expected.matches("[a-fA-F0-9]{64}"))throw new IOException("Invalid checksum");
                         target.getParentFile().mkdirs();File part=new File(target.getParentFile(),"update.part");
                         try{try(OutputStream out=new FileOutputStream(part)){download(release.url,out,64*1024*1024);}if(!expected.equalsIgnoreCase(hash(part)) || !valid(app,part))throw new IOException("Update verification failed");Files.move(part.toPath(),target.toPath(),java.nio.file.StandardCopyOption.REPLACE_EXISTING);ready=true;}finally{part.delete();}
@@ -82,7 +82,7 @@ final class AppUpdates {
             }catch(Exception e){message="Could not update: "+e.getMessage();}
             finally{busy.set(false);}
             final boolean downloaded=ready;final String status=message;
-            activity.runOnUiThread(()->{if(!activity.updatesVisible())return;if(downloaded){offered=true;new AlertDialog.Builder(activity).setTitle("Kalwer update ready").setMessage("The verified update is downloaded. Install it now?").setPositiveButton("Install",(d,w)->install()).setNegativeButton("Later",null).show();}else if(manual)Toast.makeText(activity,status,Toast.LENGTH_LONG).show();});
+            activity.runOnUiThread(()->{if(!activity.updatesVisible() || (!manual && !prefs.getBoolean("automatic_updates",true)))return;if(downloaded){offered=true;new AlertDialog.Builder(activity).setTitle("Kalwer update ready").setMessage("The verified update is downloaded. Install it now?").setPositiveButton("Install",(d,w)->install()).setNegativeButton("Later",null).show();}else if(manual)Toast.makeText(activity,status,Toast.LENGTH_LONG).show();});
         },"kalwer-updates").start();
     }
     private void install(){

@@ -28,7 +28,7 @@ final class HalftoneDrawable extends Drawable {
         color=Appearance.tint(color);outline=Appearance.tint(outline);
         this.density = density;
         signalPopup = popup && Appearance.theme == Appearance.SIGNAL_GEOMETRY;
-        radius = signalPopup ? 0 : radiusDp * density;
+        radius = signalPopup || Appearance.theme == Appearance.DITHER_PRESS ? 0 : radiusDp * density;
         stroke = outline == Color.TRANSPARENT ? 0 : density;
         int size = Math.max(4, Math.round(8 * density));
         tileSize = size;

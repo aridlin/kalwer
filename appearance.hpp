@@ -31,16 +31,30 @@ inline bool atomic_text(const std::filesystem::path& path,const std::string& val
 struct Theme { const char* name; unsigned background,accent,text; };
 // Theme indices are stored in appearance.ini and shared with Android.
 inline constexpr int signal_geometry_theme = 6;
-inline constexpr std::array<Theme,7> themes{{
+#ifdef _WIN32
+inline constexpr int windows_theme = 8;
+inline std::array<Theme,9> themes{{
+#else
+inline constexpr std::array<Theme,8> themes{{
+#endif
     {"Forest",0x081a18,0x8ce9b3,0xe0f5e8},{"Amber",0x20170b,0xf4bb65,0xffefcf},
     {"Glacier",0x0d1928,0x83d3f7,0xe0f1ff},{"Rose",0x241420,0xf1a0c5,0xffe4f0},
     {"Violet",0x19142a,0xbba1f6,0xeee7ff},{"Mono",0x191919,0xd0d0d0,0xf4f4f4},
-    {"Signal Geometry",0x140f12,signal_geometry::red,0xf9f1eb}}};
+    {"Signal Geometry",0x140f12,signal_geometry::red,0xf9f1eb},
+    {"Dither Press",0x031c10,0x86ee76,0xf4f1d9},
+#ifdef _WIN32
+    {"Windows",0xf3f3f3,0x0067c0,0x1a1a1a},
+#endif
+}};
 inline constexpr std::array<const char*,6> dithers{"Halftone","Atkinson","Floyd-Steinberg","Bayer 4x4","Bayer 8x8","Threshold"};
 struct Appearance {
     int mode=0,popup_mode=0,theme=0,opacity=72,scale=1;
     bool bw=false,keep_halftone=true,popup_keep_halftone=true;
     std::filesystem::path directory;
+#ifdef _WIN32
+    bool windows() const { return theme == windows_theme; }
+#endif
+    bool press() const { return theme == 7; }
     bool uses_signal_geometry() const { return theme == signal_geometry_theme; }
     void clamp() { mode=std::clamp(mode,0,5); popup_mode=std::clamp(popup_mode,0,5); theme=std::clamp(theme,0,static_cast<int>(themes.size())-1); opacity=std::clamp(opacity,30,95); scale=std::clamp(scale,1,8); }
     bool load(const char* name="appearance.ini") {
@@ -61,6 +75,24 @@ struct Appearance {
         unsigned r=(c>>16)&255,g=(c>>8)&255,b=c&255;
         // Theme neutral/green UI surfaces; gameplay's orange, purple and blue retain their meaning.
         if(g<r*.92 || g<b*.9) return c;
+#ifdef _WIN32
+        if(windows()) {
+            const auto& palette=themes[windows_theme];
+            const bool light=palette.background==0xf3f3f3;
+            if(g<34) return palette.background;
+            if(g<76) return light?0xffffff:0x303030;
+            if(g<145) return light?0x646464:0xbcbcbc;
+            if(r<115 || (g>224 && r<180)) return palette.accent;
+            return g<220 ? (light?0x585858:0xc9c9c9) : palette.text;
+        }
+#endif
+        if(press()) {
+            if(g < 33) return 0x031c10;
+            if(g < 70) return 0x092c1a;
+            if(g < 145) return 0x216c41;
+            if(r < 112 || (g > 225 && r < 185)) return 0x86ee76;
+            return g < 220 ? 0xabcbab : 0xf4f1d9;
+        }
         if(uses_signal_geometry()) {
             const unsigned level = std::max({r,g,b});
             if(level < 62) return level < 35 ? themes[theme].background : signal_geometry::coal;
@@ -80,6 +112,36 @@ inline std::string theme_css(std::string css) {
         bool hex=true;for(size_t j=1;j<=6;++j)hex=hex && std::isxdigit(static_cast<unsigned char>(css[i+j]));
         if(!hex || (i+7<css.size() && std::isxdigit(static_cast<unsigned char>(css[i+7]))))continue;
         unsigned value=unsigned(std::stoul(css.substr(i+1,6),nullptr,16));char text[8];std::snprintf(text,sizeof(text),"#%06x",appearance.tint(value));css.replace(i,7,text);i+=6;
+    }
+    if(appearance.press()) {
+        for(auto name : {"JetBrainsMono Nerd Font","JetBrains Mono"}) {
+            for(auto pos=css.find(name); pos!=std::string::npos; pos=css.find(name,pos+1))
+                css.replace(pos,std::string(name).size(),"IBM Plex Mono");
+        }
+        if(css.find("#kalwer-settings")!=std::string::npos)
+            css += "#kalwer-settings .settings-heading {font-family:'Archivo Black';color:#f4f1d9;}"
+                   "#kalwer-settings button {border-radius:0;box-shadow:none;background:#092c1a;color:#f4f1d9;}"
+                   "#kalwer-settings button:focus {border:1px solid #86ee76;}"
+                   "#kalwer-settings button.save label {color:#031c10;}"
+                   "#kalwer-settings entry,#kalwer-settings check {border-radius:0;background:#092c1a;color:#f4f1d9;}"
+                   "#kalwer-settings check:checked {background:#86ee76;color:#031c10;}"
+                   "#kalwer-settings button:hover {background:#216c41;}"
+                   "#kalwer-settings button.save:hover {background:#f4f1d9;}";
+        if(css.find("#kalwer-file-content button.file-icon")!=std::string::npos)
+            css += "#kalwer-file-content button,#kalwer-file-content button.file-place,"
+                   "#kalwer-file-content entry,#kalwer-file-content flowboxchild {border-radius:0;box-shadow:none;}"
+                   "#kalwer-file-content button {background:#092c1a;color:#f4f1d9;border-color:#216c41;}"
+                   "#kalwer-file-content button:hover,#kalwer-file-content button.current,"
+                   "#kalwer-file-content flowboxchild:selected {background:#216c41;border-color:#86ee76;box-shadow:none;}"
+                   "#kalwer-file-content entry:focus {border-color:#86ee76;}";
+        if(css.find("#kalwer-inline-input")!=std::string::npos)
+            css += "#kalwer-inline-input,#kalwer-inline-input text {font-family:'IBM Plex Mono';}"
+                   "#kalwer-inline-input text selection {background:#86ee76;color:#031c10;}";
+        if(css.find("#kalwer-output-header")!=std::string::npos)
+            css += "#kalwer-output-header {background:#092c1a;border-bottom:1px solid #216c41;}"
+                   "#kalwer-output-header #kalwer-output-title {font-family:'Archivo Black';background:#86ee76;color:#031c10;}"
+                   "#kalwer-output-header button {border-radius:0;background:#092c1a;color:#f4f1d9;}"
+                   "#kalwer-output-header button:hover {background:#86ee76;color:#031c10;}";
     }
     return css;
 }

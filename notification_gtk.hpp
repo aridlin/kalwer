@@ -53,9 +53,20 @@ struct Card {
         cairo_set_operator(cr,CAIRO_OPERATOR_OVER);
         cairo_translate(cr,side?offset(w):0,side?0:offset(h));
         double edge=state.notice_outline;
-        rounded_rectangle(cr,edge/2,edge/2,w-edge,h-edge+(side?0:8),8);
+        const bool press=kalwer::appearance.press();
+        if (press) {
+            const double a=edge/2;
+            cairo_move_to(cr,a,a); cairo_line_to(cr,w-a-10,a);
+            cairo_line_to(cr,w-a,10+a); cairo_line_to(cr,w-a,h-a);
+            cairo_line_to(cr,a,h-a); cairo_close_path(cr);
+        } else rounded_rectangle(cr,edge/2,edge/2,w-edge,h-edge+(side?0:8),8);
         theme_source_rgba(cr,0,.075,.043,.975); cairo_fill_preserve(cr);
         theme_source_rgba(cr,.31,.68,.47,.86); cairo_set_line_width(cr,edge); cairo_stroke(cr);
+        if (press) {
+            const SignalPaint paint{cr};
+            paint(0,0,4,h,0x86ee76);
+            for(int i=14;i<82;i+=4) paint(w-i,2,2,3,0x216c41);
+        }
         if (side) {
             cairo_set_line_width(cr,2.5);
             cairo_arc(cr,33,37,20,0,2*G_PI);
@@ -65,7 +76,7 @@ struct Card {
                 theme_source_rgba(cr,.53,.90,.66,1); cairo_stroke(cr);
             }
             auto* marker=pango_cairo_create_layout(cr);
-            auto* marker_font=pango_font_description_from_string("JetBrains Mono Bold 13");
+            auto* marker_font=pango_font_description_from_string(press?"IBM Plex Mono Bold 13":"JetBrains Mono Bold 13");
             pango_layout_set_font_description(marker,marker_font);
             pango_font_description_free(marker_font);
             pango_layout_set_text(marker,(number?std::to_string(number):icon).c_str(),-1);
@@ -77,7 +88,7 @@ struct Card {
             else pango_cairo_show_layout(cr,marker);
             const bool has_detail=number || !detail.empty() || content==Content::buttons;
             const double title_center=has_detail ? 27 : h/2.;
-            auto* title_font=pango_font_description_from_string("JetBrains Mono SemiBold 11");
+            auto* title_font=pango_font_description_from_string(press?"IBM Plex Mono Bold 11":"JetBrains Mono SemiBold 11");
             pango_layout_set_font_description(marker,title_font);
             pango_font_description_free(title_font);
             pango_layout_set_text(marker,title.c_str(),-1);
@@ -130,7 +141,7 @@ struct Card {
             } else draw_icon(cr,"kalwer",13,12,22);
             if (title.empty()) return;
             PangoLayout* text=pango_cairo_create_layout(cr);
-            auto* font=pango_font_description_from_string(interactive?"JetBrains Mono SemiBold 10":"JetBrains Mono SemiBold 12");
+            auto* font=pango_font_description_from_string(press?(interactive?"IBM Plex Mono Bold 10":"IBM Plex Mono Bold 12"):interactive?"JetBrains Mono SemiBold 10":"JetBrains Mono SemiBold 12");
             pango_layout_set_font_description(text,font); pango_font_description_free(font);
             pango_layout_set_text(text,title.c_str(),-1);
             int left=content_left();
@@ -227,17 +238,47 @@ struct Card {
         }
     }
 };
+// A layer with exclusive zone -1 uses the full monitor origin. GTK on
+// Wayland often reports that same rectangle as the work area, although
+// Hyprland centers the launcher in the remainder below an exclusive bar.
+inline GdkPoint launcher_origin(GdkRectangle area) {
+    GdkPoint fallback{area.x+(area.width-kWindowWidth)/2,area.y+(area.height-kWindowHeight)/2};
+    if (!g_getenv("HYPRLAND_INSTANCE_SIGNATURE")) return fallback;
+    gchar* args[]={const_cast<gchar*>("hyprctl"),const_cast<gchar*>("-j"),const_cast<gchar*>("clients"),nullptr};
+    std::string json;
+    if (!run_capture(args,json)) return fallback;
+    auto* parser=json_parser_new();
+    if (json_parser_load_from_data(parser,json.c_str(),-1,nullptr) &&
+        JSON_NODE_HOLDS_ARRAY(json_parser_get_root(parser))) {
+        auto* clients=json_node_get_array(json_parser_get_root(parser));
+        for (guint i=0;i<json_array_get_length(clients);++i) {
+            auto* client=json_array_get_object_element(clients,i);
+            if (!client || json_object_get_int_member_with_default(client,"pid",-1)!=getpid() ||
+                !json_object_get_boolean_member_with_default(client,"mapped",FALSE) ||
+                g_strcmp0(json_object_get_string_member_with_default(client,"title",""),"Kalwer")!=0 ||
+                !json_object_has_member(client,"at")) continue;
+            auto* pos=json_object_get_array_member(client,"at");
+            if (pos && json_array_get_length(pos)==2)
+                fallback={int(json_array_get_int_element(pos,0)),int(json_array_get_int_element(pos,1))};
+            break;
+        }
+    }
+    g_object_unref(parser);
+    return fallback;
+}
+
 inline void open_top_card(Card& card,GdkMonitor* monitor,const GdkRectangle& area,GtkWidget* widget=nullptr,
                           Content kind=Content::input) {
     int x,y; gtk_window_get_position(GTK_WINDOW(state.window),&x,&y);
 #ifdef KALWER_HAVE_LAYER_SHELL
     if (gtk_layer_is_supported()) {
-        x=area.x+(area.width-kWindowWidth)/2; y=area.y+(area.height-kWindowHeight)/2;
+        const auto origin=launcher_origin(area);
+        x=origin.x; y=origin.y;
     }
 #endif
     int width=kind==Content::buttons?std::min(area.width,int(kSearchWidth)-28):
               card.layout==Layout::wide?kSearchWidth-28:300;
-    const int height=kind==Content::buttons?82:46;
+    const int height=kind==Content::buttons?76:46;
     x=std::clamp(x+int(kSearchX)+14,area.x,std::max(area.x,area.x+area.width-width));
     y=std::max(area.y,y+int(kSearchY)+update_banner.offset()-height);
     card.open(monitor,x,y,width,height,widget,kind);

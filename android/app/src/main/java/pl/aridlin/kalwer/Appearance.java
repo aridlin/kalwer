@@ -9,11 +9,12 @@ final class Appearance {
     static final String[] MODES={"Halftone","Atkinson","Floyd-Steinberg","Bayer 4x4","Bayer 8x8","Threshold"};
     // Keep indices aligned with the shared native runtime.
     static final int SIGNAL_GEOMETRY = 6;
+    static final int DITHER_PRESS = 7;
     static final int SIGNAL_CREAM = 0xffffe08a;
-    static final String[] THEMES={"Forest","Amber","Glacier","Rose","Violet","Mono","Signal Geometry"};
-    static final int[] DARK={0x081a18,0x20170b,0x0d1928,0x241420,0x19142a,0x191919,0x140f12};
-    static final int[] ACCENT={0x8ce9b3,0xf4bb65,0x83d3f7,0xf1a0c5,0xbba1f6,0xd0d0d0,SignalDrawable.RED & 0xffffff};
-    static final int[] TEXT={0xe0f5e8,0xffefcf,0xe0f1ff,0xffe4f0,0xeee7ff,0xf4f4f4,0xf9f1eb};
+    static final String[] THEMES={"Forest","Amber","Glacier","Rose","Violet","Mono","Signal Geometry","Dither Press"};
+    static final int[] DARK={0x081a18,0x20170b,0x0d1928,0x241420,0x19142a,0x191919,0x140f12,0x031c10};
+    static final int[] ACCENT={0x8ce9b3,0xf4bb65,0x83d3f7,0xf1a0c5,0xbba1f6,0xd0d0d0,SignalDrawable.RED & 0xffffff,0x86ee76};
+    static final int[] TEXT={0xe0f5e8,0xffefcf,0xe0f1ff,0xffe4f0,0xeee7ff,0xf4f4f4,0xf9f1eb,0xf4f1d9};
     static int mode=0,popupMode=0,theme=0,scale=1;
     static boolean bw=false,keepHalftone=true,popupHalftone=true;
     static int clamp(int x,int lo,int hi){return Math.max(lo,Math.min(hi,x));}
@@ -23,6 +24,11 @@ final class Appearance {
         int r=Color.red(color),g=Color.green(color),b=Color.blue(color);
         if(g<r*.92 || g<b*.9)return color;
         int max = Math.max(r, Math.max(g, b));
+        if (theme == DITHER_PRESS) {
+            int rgb = g < 33 ? DARK[theme] : g < 70 ? 0x092c1a : g < 145 ? 0x216c41 :
+                r < 112 || (g > 225 && r < 185) ? ACCENT[theme] : g < 220 ? 0xabcbab : TEXT[theme];
+            return (color & 0xff000000) | rgb;
+        }
         if (theme == SIGNAL_GEOMETRY) {
             int rgb = max < 35 ? DARK[theme] : max < 62 ? 0x1e1419 :
                 max < 183 ? ACCENT[theme] : max < 221 ? 0xc5b7bb : TEXT[theme];
