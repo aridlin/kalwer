@@ -13,6 +13,7 @@
 #include "update_status.hpp"
 #include "games_gtk.hpp"
 #include "categories_gtk.hpp"
+#include "bluetooth_gtk.hpp"
 #include "fred_gtk.hpp"
 #include <optional>
 #include <gtk/gtk.h>
@@ -133,9 +134,9 @@ constexpr int kQueryLimit = 512;
 constexpr int kOutputWidth = 320;
 constexpr int kOutputHeight = 378;
 #ifdef KALWER_LOCAL_BUILD
-constexpr const char* kKalwerVersion = "0.13.17+local.1";
+constexpr const char* kKalwerVersion = "0.13.18+local.1";
 #else
-constexpr const char* kKalwerVersion = "0.13.17";
+constexpr const char* kKalwerVersion = "0.13.18";
 #endif
 constexpr const char* kLatestReleaseUrl =
     "https://github.com/aridlin/kalwer/releases/latest";
@@ -868,9 +869,10 @@ void draw_clipboard_icon(cairo_t* cr,double x,double y,double size) {
     cairo_restore(cr);
 }
 
-enum class CommandGlyph { help, folder, settings, globe, game, timer, terminal, power };
+enum class CommandGlyph { help, folder, settings, globe, game, timer, terminal, power, bluetooth };
 
 CommandGlyph slash_glyph(std::string_view name) {
+    if (name=="/bluetooth") return CommandGlyph::bluetooth;
     if (name=="/delaypress" || name=="/jobs") return CommandGlyph::timer;
     if (name=="/file" || name=="/files" || name=="/binup" || name==kalwer::video_download::command || name=="/apps" ||
         name.find("index")!=name.npos || name.ends_with("-import")) return CommandGlyph::folder;
@@ -933,6 +935,9 @@ void draw_slash_icon(cairo_t* cr,const std::string& name,double x,double y,doubl
     case CommandGlyph::terminal:
         rounded_rectangle(cr,3,5,18,14,3);
         line(6,9,9,12); line(9,12,6,15); line(12,15,17,15); break;
+    case CommandGlyph::bluetooth:
+        cairo_move_to(cr,6,6); cairo_line_to(cr,17,16); cairo_line_to(cr,12,21);
+        cairo_line_to(cr,12,3); cairo_line_to(cr,17,8); cairo_line_to(cr,6,18); break;
     case CommandGlyph::power:
         cairo_new_sub_path(cr); cairo_arc(cr,12,12,8,-G_PI/3,4*G_PI/3);
         line(12,3,12,12); break;
@@ -1091,7 +1096,9 @@ void draw_entry_contents(cairo_t* cr, const std::string& text) {
 
     if (!placeholder && cursor_byte == text.size() && selection_start == selection_end) {
         const auto suggestion = suggested_completion();
-        if (suggestion.size() > text.size()) {
+        // An alias like /bt can complete to /bluetooth without being its prefix.
+        if (suggestion.size() > text.size() &&
+            g_ascii_strncasecmp(suggestion.c_str(), text.c_str(), text.size()) == 0) {
             draw_layout(cr, suggestion.substr(text.size()), text_x - scroll_x + cursor_layout_x, text_y,
                         "JetBrainsMono Nerd Font SemiBold 15", 0.40, 0.46, 0.43);
         }
@@ -3675,6 +3682,13 @@ void activate_selection(bool elevated = false) {
         }
         else if (name == "/config-save") open_popup({"CONFIG",kalwer::appearance.save("preset.ini")?"Appearance preset saved.":"Could not save preset."});
         else if (name == "/config-load") { bool ok=kalwer::appearance.load("preset.ini");if(ok)save_settings();open_popup({"CONFIG",ok?"Preset restored. Reopen Kalwer to see it.":"No readable preset found."}); }
+        else if (name == "/bluetooth") {
+            stop_query();
+            state.opening = state.closing = false;
+            state.hidden_us = g_get_monotonic_time();
+            gtk_widget_hide(state.window);
+            kalwer::bluetooth::show(state.app);
+        }
         else if (name == "/categories") kalwer::categories::edit(GTK_WINDOW(state.window));
         else if (name == "/config") show_settings_window();
         else if (name == "/help") { auto help=kalwer::help(availability::enabled());help.body+="\nNOTES (Linux)\n";help.body+=kalwer::notes::help;open_popup(help); }
@@ -4407,6 +4421,7 @@ void show_popup() {
 }
 
 void activate(GtkApplication* app, gpointer) {
+    if (kalwer::bluetooth::panel) { kalwer::bluetooth::show(app); return; }
     if(kalwer::files::window){gtk_window_present(GTK_WINDOW(kalwer::files::window));return;}
     if ((state.output_game || state.output_fred) && state.output_window) { gtk_window_present(GTK_WINDOW(state.output_window)); return; }
     if (state.window) {
@@ -4433,7 +4448,7 @@ void activate(GtkApplication* app, gpointer) {
     g_timeout_add(30, poll_files, nullptr);
     g_timeout_add_seconds(1, +[](gpointer) -> gboolean {
         if (availability::picker.window || availability::suggestion.window || notice::timer.source || !update_ready || update_status.checking() || update_restart_path.empty() || state.output_window || file_index.busy() || notes_busy || notes_login_window || kalwer::files::window ||
-            (state.window && gtk_widget_get_visible(state.window)) || state.settings_window) return G_SOURCE_CONTINUE;
+            (state.window && gtk_widget_get_visible(state.window)) || state.settings_window || kalwer::bluetooth::panel) return G_SOURCE_CONTINUE;
         for (const auto& job : state.jobs) {
             int status = 0;
             if (!read_job_status(job.session, status) && tmux_session_exists(job.session)) return G_SOURCE_CONTINUE;
@@ -4581,6 +4596,7 @@ void activate(GtkApplication* app, gpointer) {
 }
 
 void cleanup() {
+    if (kalwer::bluetooth::panel) gtk_widget_destroy(kalwer::bluetooth::panel->window);
     startup_prompt::card.close();
     launcher_notice::close();
     if (state.blur_source) g_source_remove(state.blur_source);

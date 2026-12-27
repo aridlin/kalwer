@@ -10,6 +10,11 @@ int main() {
     assert(kalwer::matching_commands("/S").front()->name=="/settings");
     assert(kalwer::matching_commands("/file").front()->name=="/file");
     assert(kalwer::matching_commands("/files").front()->name=="/files");
+#ifdef __linux__
+    assert(kalwer::matching_commands("/BT").at(0)->name=="/bluetooth");
+    assert(kalwer::matching_commands("/blue").at(0)->name=="/bluetooth");
+    assert(kalwer::help().body.find("/bluetooth")!=std::string::npos);
+#endif
     for (const auto& command : kalwer::commands) {
         const auto exact=kalwer::matching_commands(std::string(command.name),true);
         assert(!exact.empty() && exact.front()==&command);

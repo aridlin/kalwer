@@ -18,6 +18,9 @@ inline constexpr std::array commands = {
     Command{"/web", "Search the web", "? "},
     Command{"/file", "Browse files with thumbnails, preview and bookmarks: /file [path]", ""},
     Command{"/jobs", "Show background commands", "<"},
+#ifdef __linux__
+    Command{"/bluetooth", "Scan, pair and manage Bluetooth devices (/bt)", ""},
+#endif
     Command{"/categories", "Manage app groups", ""},
     Command{"/updates", "Update status and running version", ""},
 
@@ -64,6 +67,9 @@ inline constexpr std::array commands = {
 };
 inline std::vector<const Command*> matching_commands(std::string prefix, bool availability_enabled=false) {
     for (auto& c : prefix) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+#ifdef __linux__
+    if (prefix == "/bt") prefix = "/bluetooth";
+#endif
     std::vector<const Command*> matches;
     static const Command secret{"/doom","Koom",""};
     static const Command unlock{"/unlockall","Unlock games",""};

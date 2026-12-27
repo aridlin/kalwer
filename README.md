@@ -223,6 +223,24 @@ g++ -O2 -std=c++20 -pthread tests/system_file_index_test.cpp -o /tmp/kalwer-syst
 /tmp/kalwer-system-index-test
 ```
 
+## Bluetooth devices (Linux)
+
+Open `/bluetooth` or `/bt` to manage devices through BlueZ. The panel lists
+connected devices first and shows battery levels when available. Choose an
+adapter if you have several. Select **Scan** to look for nearby devices for
+30 seconds. **Stop scan** or closing the panel releases Kalwer's scan.
+
+Type part of a name or address to filter the list. Use Down to move into the
+list and Enter to pair, connect or disconnect the selected device. Complete
+pairing prompts in your desktop's Bluetooth agent (for example, Blueman).
+**Trust** and **Untrust** change the device's trust setting. **Forget** requires
+a second click to remove the pairing. Esc cancels that confirmation or closes
+the panel.
+
+The panel needs the system Bluetooth service and a running pairing agent for
+new pairings. It uses GIO on the system bus. Run `tests/run_bluetooth.sh` with
+Xvfb and dbus-run-session installed to test against an isolated mock service.
+
 ## Commands, completion and reusable popups
 
 Type `/` for the command list. `/help` opens scrollable help in the animated
